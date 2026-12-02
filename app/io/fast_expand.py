@@ -33,21 +33,22 @@ import numpy as np
 
 from .fast_dxf import gather, gather_str
 
+from .. import config
 from ..render.fast_sub import (Affine, SubBuilder, transform_circle,
                                transform_ellipse)
 
 #: 块引用递归深度上限（防自引用死循环）
-MAX_DEPTH = 16
+MAX_DEPTH = config.EXPAND_MAX_DEPTH
 #: 单个 INSERT 展开的子图元上限（异常图纸保护）
-MAX_SUB = 200_000
-#: SPLINE / HATCH 边界的展平容差（世界单位，与 builder.spline 一致）
-FLATTEN = 0.05
+MAX_SUB = config.EXPAND_MAX_SUB
+#: SPLINE / HATCH 边界的展平容差（世界单位，与 builder.spline 共用同一个值）
+FLATTEN = config.FLATTEN_TOL
 #: 一张图纸所有 HATCH 图案线的总量上限。
 #:
 #: 200k 图实测：图案线占子图元总数的 60% 以上（建筑图墙体密集）。
 #: 上限 60 万条对应约 10MB 的 f 数组，可在 P8 的 1.2GB 预算内；
 #: 超出后剩余填充退化为边界轮廓——不会画错，只是不填充。
-MAX_HATCH_SEGMENTS = 600_000
+MAX_HATCH_SEGMENTS = config.EXPAND_MAX_HATCH_SEGMENTS
 
 
 class Expander:

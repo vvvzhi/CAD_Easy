@@ -57,9 +57,9 @@ from .raster_cache import (RasterCache, blit, paint_tile, rasterize,
 from .fast_geom import emit_entity
 
 #: 尺寸桶数量（0 = 最小实体，3 = 最大实体）
-LOD_BUCKETS = 4
+LOD_BUCKETS = config.LOD_BUCKETS
 #: 单个实体最多被复制到多少个瓦片（超出则归入「超大实体」，每帧必画）
-_MAX_TILE_SPAN = 16
+_MAX_TILE_SPAN = config.TILE_MAX_SPAN
 
 
 # ═══════════════════════════════════════════════════════════════════

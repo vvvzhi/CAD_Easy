@@ -21,10 +21,12 @@ import math
 
 import numpy as np
 
+from .. import config
+
 #: 拾取容差（屏幕像素）
-PICK_PX = 6.0
+PICK_PX = config.PICK_PX
 #: 夹点大小（屏幕像素），绘制与命中都用它
-GRIP_PX = 5.0
+GRIP_PX = config.GRIP_PX
 
 
 class Selection:

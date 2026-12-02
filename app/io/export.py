@@ -33,11 +33,11 @@ EXT = {".png": "png", ".pdf": "pdf", ".svg": "svg"}
 
 #: 默认导出分辨率（像素 / 世界单位）。只在 `scale=None` 时用：
 #: 200k 图纸的包围盒可能上千单位宽，此时按 2 px/单位 会得到几万像素的图。
-DEFAULT_SCALE = 1.0
+DEFAULT_SCALE = config.EXPORT_DEFAULT_SCALE
 
 #: 单边最大像素。超过这个尺寸的 QImage 会分配失败（内存）或让 PDF
 #: 写出一个几米宽的页面，谁也不想要。
-MAX_PX = 12000
+MAX_PX = config.EXPORT_MAX_PX
 
 
 @dataclass

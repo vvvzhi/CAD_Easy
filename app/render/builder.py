@@ -235,7 +235,7 @@ class GeometryBuilder:
     def spline(self, entity) -> QPainterPath:
         """样条：交给 ezdxf 的 path 模块（它内部会做 NURBS 求值）。
 
-        用 0.05 世界单位展平容差；样条通常不长，点数量可控。
+        用 `config.FLATTEN_TOL`（0.05 世界单位）展平；样条通常不长，点数量可控。
         """
         from ezdxf.path import make_path
 
@@ -244,7 +244,7 @@ class GeometryBuilder:
             ez_path = make_path(entity)
             if ez_path is None:
                 return p
-            pts = [(v.x, v.y) for v in ez_path.flattening(0.05)]
+            pts = [(v.x, v.y) for v in ez_path.flattening(config.FLATTEN_TOL)]
         except Exception:
             return p
         if len(pts) < 2:

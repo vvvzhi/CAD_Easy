@@ -25,8 +25,10 @@ from __future__ import annotations
 import os
 from pathlib import PurePath
 
+from .. import config
+
 #: 兜底字体（当前渲染默认，保持逐像素一致）
-FALLBACK = "Segoe UI"
+FALLBACK = config.FONT_FALLBACK
 
 #: 主字体 stem → 候选 Qt 字体族（按优先级）
 _FONT_MAP: dict[str, tuple[str, ...]] = {

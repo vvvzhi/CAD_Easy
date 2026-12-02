@@ -36,14 +36,16 @@ from dataclasses import dataclass, field
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QFont, QPainterPath, QPen
 
+from .. import config
+
 #: 兜底字体族。DXF 没写字体或字体缺失时使用。
-FONT_FAMILY = "Segoe UI"
+FONT_FAMILY = config.FONT_FALLBACK
 
 #: 小于这个像素高度就不画：0.8px 的字形是一团灰雾，既看不清又白花时间
-MIN_TEXT_PX = 5
+MIN_TEXT_PX = config.MIN_TEXT_PX
 
 #: 单条文字最多画多少个字符（防止畸形文件里 10 万字符的 TEXT 卡死一帧）
-MAX_CHARS = 512
+MAX_CHARS = config.MAX_TEXT_CHARS
 
 #: cap/em 比值缓存：字体族 → 比值（首次使用时测量）
 _CAP_RATIO: dict[str, float] = {}
