@@ -11,6 +11,8 @@
   * `main.py` 要排除测试基准夹具（tests/ 不打包）
   * PySide6 的 Qt 平台插件由 hook 自动收集
   * ezdxf 的字体资源需显式带入（文字渲染要用到 SHX/TTF 索引）
+  * `app/data/blank_r2018.dxf` 必须带入：`Document.new()` 复制它来建空图，
+    缺了会退回 `ezdxf.new()`，冷启动多花约 1s（见 docs/REVIEW_2026-12.md §1.2）
   * ODA File Converter 是外部程序，不随包分发；由 tools/get_oda.py 安装
 """
 from pathlib import Path
@@ -27,6 +29,8 @@ a = Analysis(
     binaries=[],
     datas=[
         (str(ICON), 'assets'),
+        # 空白模板：`app/resources.py` 在冻结版里按 sys._MEIPASS/app/data 找
+        (str(ROOT / 'app' / 'data' / 'blank_r2018.dxf'), 'app/data'),
     ] + collect_data_files('ezdxf', includes=['fonts/*', 'fonts/**/*']),
     hiddenimports=[
         'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets',

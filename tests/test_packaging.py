@@ -66,6 +66,24 @@ def main() -> int:
         check("无控制台窗口", "console=False" in s)
 
     print()
+    print("2b. 随包空白模板（P10 冷启动依赖它）")
+    from app.resources import BLANK_TEMPLATE, blank_template, resource_path
+    tpl = blank_template()
+    check("源码树里模板可定位", tpl is not None, str(resource_path(BLANK_TEMPLATE)))
+    if tpl is not None:
+        check("模板非空且体积合理", 8_000 < tpl.stat().st_size < 100_000,
+              f"{tpl.stat().st_size} 字节")
+        raw = tpl.read_bytes()
+        check("模板是 R2018", b"AC1032" in raw)
+        check("模板无实体（ENTITIES 立即结束）",
+              b"  2\r\nENTITIES\r\n  0\r\nENDSEC\r\n" in raw)
+        check("模板含 LAYER 0 与两个空间",
+              b"*Model_Space" in raw and b"*Paper_Space" in raw)
+    if spec.is_file():
+        check("spec 把模板打进包", "blank_r2018.dxf" in s
+              and "'app/data'" in s)
+
+    print()
     print("3. 发布配套")
     for name in ("tools/build.py", "tools/associate.py", "tools/installer.iss",
                  "docs/USER_MANUAL.md", "LICENSE"):

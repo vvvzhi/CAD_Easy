@@ -240,23 +240,40 @@ class Document:
 
     @classmethod
     def new(cls) -> "Document":
-        """新建空白图纸：生成最小 DXF 源，走与打开相同的快速路径。
+        """新建空白图纸：复制随包模板，走与打开相同的快速路径。
 
-        早先 `new()` 只有一个空的 `cls()`，`fast` 为 None，界面上新建
-        图纸后 `Editor(doc)` 直接抛 EditError，画不了任何东西（P1-0）。
-        这里写一份 R2018 最小空 DXF 到临时文件，再按 `open_fast()` 的
-        方式读入，使新建图纸从第一笔开始就走命令层 + 增量保存链路。
+        ═══ 为什么不再用 `ezdxf.new()` ═══
+        早先这里 `ezdxf.new("R2018")` + `saveas()` 现造空模板：实测
+        986–1210ms（首次还含 `import ezdxf` 的 1.25s），而 P10 冷启动判据
+        是 1.5s —— 光新建一张空图就用掉大半预算。而每次造出来的模板逐字节
+        相同，等于每次启动都重算一个常量。
+
+        现在改为复制随包的 `app/data/blank_r2018.dxf`（18KB，R2018/UTF-8/
+        无实体/含 LAYER 0 与 *Model_Space/*Paper_Space），再走 `open_fast()`
+        的同一条读取链路：实测 23.5ms，且 **`ezdxf` 全程不加载**。
+
+        模板缺失（有人只拷了 .py 没拷 data/）时退回旧行为，保证功能不丢。
         """
+        import shutil
         import tempfile
 
         from ..io.fast_dxf import read_entities
+        from ..resources import blank_template
 
-        d = cls()
         tmp_dir = Path(tempfile.mkdtemp(prefix="cadeasy_new_"))
         tmp = tmp_dir / "blank.dxf"
-        ezdxf = _ezdxf()
-        doc = ezdxf.new("R2018")
-        doc.saveas(tmp)
+        tpl = blank_template()
+        if tpl is not None:
+            try:
+                shutil.copyfile(tpl, tmp)
+            except OSError:
+                tpl = None
+        if tpl is None:
+            # 兜底：没有随包模板就现造一份（慢，但功能等价）
+            doc = _ezdxf().new("R2018")
+            doc.saveas(tmp, encoding="utf-8")
+
+        d = cls()
         d.path = tmp
         d._saved_path = None
         d._new_template = tmp          # 首次另存为后可清理
