@@ -5,7 +5,7 @@
 ## 状态
 
 **M0 / G1–G4 / M3 / M3e / M3f（插入块）/ M4 性能硬化 / 图层与侧边面板 / M5 打包发布全部验收通过。 M6（镜像 / 偏移 / 修剪 / 阵列）、M7（统一命令调度器 / 文本命令输入）、属性面板可编辑、TEXTSTYLE 字体解析也已验收通过。
-性能指标 11 项全部达标，44 个测试文件全绿（全量回归通过）；冻结版 exe 启动冒烟通过。Phase 0（保存链路数据丢失）、P1-0（新建图纸可编辑）与 P1（DWG 目标版本可选 / 逻辑删除单一真相源）已验收：另存/连续保存/保存后撤销（含文字/颜色/线宽语义属性）/复合实体复制均闭环，新建图纸从第一笔起走命令层编辑且保持空图（演示实体已移除）；保存后重扫已优化到 O(n)，200k 零修改保存 1.4s、DWG 保存 6.3s，另存 DWG 可选 ACAD9–ACAD2018 版本。关闭窗口会拦截未保存改动并清理文档临时文件。图层语义已补齐：隐藏/冻结图层
+性能指标 11 项全部达标，45 个测试文件全绿（全量回归通过）；冻结版 exe 启动冒烟通过。Phase 0（保存链路数据丢失）、P1-0（新建图纸可编辑）与 P1（DWG 目标版本可选 / 逻辑删除单一真相源）已验收：另存/连续保存/保存后撤销（含文字/颜色/线宽语义属性）/复合实体复制均闭环，新建图纸从第一笔起走命令层编辑且保持空图（演示实体已移除）；保存后重扫已优化到 O(n)，200k 零修改保存 1.4s、DWG 保存 6.3s，另存 DWG 可选 ACAD9–ACAD2018 版本。关闭窗口会拦截未保存改动并清理文档临时文件。图层语义已补齐：隐藏/冻结图层
 不参与点选与框选，锁定图层真的拦得住编辑且不能设为当前图层。文字按 STYLE 表字体渲染，SHX 大字体退回最接近的系统字体。命令行与菜单/按钮共用同一套工具，含 INSERT/BLOCKS 与 HATCH（实心 + ANSI/ISO 图案填充）。**
 
 | 指标 | 目标 | 实测 |
@@ -148,6 +148,7 @@ python tests\test_layers.py          # 图层保存/可见性/锁定/撤销/ODA 
 python tests\test_panels_ui.py       # 图层/属性/命令行面板（25 项）
 python tests\test_m4_hardening.py    # M4 收口：分片/LOD/编辑/撤销（14 项）
 python tests\test_delete_save.py     # 删除+保存回归（四类实体，41 项）
+python tests\test_golden_save.py     # golden 保存链路（15 场景/94 项，含基准锁与双读器交叉，7s）
 python tests\test_save_consistency.py # Phase 0：另存/连续保存/保存后撤销(含语义属性)/复制/fallback（21 项）
 python tests\test_new_document.py    # P1-0：新建图纸可编辑（11 项）
 python tests\test_close_guard.py     # 关闭保护：关闭/新建未保存改动拦截、另存、释放文档（13 项）
@@ -156,11 +157,14 @@ python tests\test_packaging.py      # M5 打包资源静态验收（25 项）
 python tests\test_packaged_exe.py   # M5 冻结版 exe 冒烟（需先 build）
 ```
 
-或一次跑完全部 43 个：`python _regress.py`（约 10 分钟；可按名字过滤，
+或一次跑完全部 44 个：`python _regress.py`（约 10 分钟；可按名字过滤，
 例如 `python _regress.py insert snap`）。无 pytest，直接 `python tests\xxx.py`，
 以 `exit=0` 为准。
 
 > 计时类测试（P5/P6/P7）**必须串行跑**：并发会让帧时失真。
+> golden 基准锁在语义断言之外额外锁历史产物；误改基准后重锁用
+> `GOLDEN_UPDATE=1 python tests\test_golden_save.py`（**必须先确认语义断言全绿**），
+> 有效性用 `python tools\_mutation_check.py` 复核（注入缺陷应被抓出）。
 
 ## 目录
 
@@ -177,6 +181,7 @@ CAD_Easy/
 │   ├── ui/                PySide6 界面（画布、主窗口、panels 侧边面板）
 │   └── log.py             环形日志 + 崩溃转储
 └── tests/                 验收测试与基准
+    └── golden/            golden 语料(in/) + 基准锁(expected/)，见 docs/REVIEW_2026-12.md §10
 ```
 
 捕捉引擎在 `app/interact/snap.py`（只读几何、不修改文档），由

@@ -1,0 +1,62 @@
+{
+ "entities": {
+  "E00000": {
+   "box": [
+    1.0,
+    2.0,
+    3.0,
+    4.0
+   ],
+   "color": 256,
+   "g": {
+    "p0": [
+     1.0,
+     2.0
+    ],
+    "p1": [
+     3.0,
+     4.0
+    ]
+   },
+   "layer": "0",
+   "t": "LINE"
+  },
+  "E00001": {
+   "box": [
+    42.5,
+    52.5,
+    57.5,
+    67.5
+   ],
+   "color": 256,
+   "g": {
+    "c": [
+     50.0,
+     60.0
+    ],
+    "r": 7.5
+   },
+   "layer": "0",
+   "t": "CIRCLE"
+  }
+ },
+ "handles": [
+  "E00000",
+  "E00001"
+ ],
+ "layers": {
+  "0": {
+   "color": 7,
+   "linetype": "Continuous"
+  },
+  "Defpoints": {
+   "color": 7,
+   "linetype": "Continuous"
+  }
+ },
+ "types": {
+  "CIRCLE": 1,
+  "LINE": 1
+ },
+ "version": "AC1032"
+}
