@@ -367,8 +367,34 @@ def attr(ts: TagStream, code: int, dtype, mask=None) -> np.ndarray:
 
 
 def attr_str(ts: TagStream, code: int, default: bytes,
-             width: int = 64) -> np.ndarray:
+             width: int | None = None) -> np.ndarray:
+    """取字符串组码，散列到 (n_ent,) 定宽 bytes 数组。缺省填 `default`。
+
+    ═══ 为什么宽度改成按实际最大长度算 ═══
+    早先这里硬编码 `width=64`（图层/线型）、`24`（句柄）、`16`（类型），
+    全是「按最坏情况付全款」。200k 实体的实测代价（见
+    docs/REVIEW_2026-12.md P-3b）：
+
+        列        width=64    width=8    内存
+        图层        201.4ms     44.9ms   12.8MB → 1.6MB
+        线型          5.0ms      2.4ms   12.8MB → 1.6MB
+        句柄(24→8)   84.2ms     43.7ms    4.8MB → 1.6MB
+        类型(16→8)   63.2ms     40.8ms    3.2MB → 1.6MB
+
+    而且定宽还会连带放大下游 `np.unique(return_inverse=True)` 的排序成本
+    （比较 200k×64 字节 vs 200k×8 字节，慢 5.6 倍）。
+
+    `width=None` 表示自动取 `max(len)`；显式传值仍支持（测试与特殊场景）。
+    返回值 dtype 随数据变化，调用方不应假设 `S64`——需要稳定 dtype 的
+    地方请自行 `astype`。
+    """
     rows = ts.rows(code)
+    if width is None:
+        # 实际最长值 +1 是「留一个字节余量」的保守上界（gather_str 按
+        # width 铺空格再 strip，多一个字节不影响结果）。同时必须不小于
+        # default 的长度，否则缺省值会被截断。
+        longest = int(ts.vlen[rows].max()) if rows.size else 0
+        width = max(8, longest + 1, len(default))
     out = np.zeros(ts.n_ent, dtype=f"S{width}")
     out[:] = default
     if rows.size:
@@ -388,11 +414,11 @@ class FastEntities:
     字符串列存为 bytes（图层/线型另提供 intern 视图），避免 100k 次解码。
     """
 
-    handles: np.ndarray        # S24
-    types: np.ndarray          # S16
-    layers: np.ndarray         # S64（UTF-8 bytes）
+    handles: np.ndarray        # S 宽按实际最长句柄（通常 8）
+    types: np.ndarray          # S16（类型名较短，_CHILD_TYPES 参与比较）
+    layers: np.ndarray         # S 宽按实际最长图层名（UTF-8 bytes）
     colors: np.ndarray         # int32（256 = BYLAYER）
-    ltypes: np.ndarray         # S64（UTF-8 bytes）
+    ltypes: np.ndarray         # S 宽按实际最长线型名（UTF-8 bytes）
     lineweights: np.ndarray    # int32（-1 = BYLAYER）
     aabb: np.ndarray           # (n,4) float64
     fallback: np.ndarray       # bool，True 表示需 ezdxf 处理
@@ -484,12 +510,33 @@ class FastEntities:
 
         只对唯一值解码：100k 实体通常只有几十个图层，
         逐个 decode 才是真正的成本所在。
+
+        ═══ 为什么不用 `np.unique(return_inverse=True)` ═══
+        `return_inverse=True` 会触发内部排序 + 位置回填，代价是「只求
+        unique」的 7–28 倍（200k×8 字节列实测 156ms vs 21ms）。而施工图
+        里「全图只有一个图层」是极常见的情形 —— 那种情况下为 1 个唯一值
+        付 200k 次排序完全不值。所以分两条路：
+
+            uniform（全部相同）→ 全 0 id，直接返回           3–8ms
+            一般                → unique + searchsorted          24–25ms
+
+        ═══ id 语义必须与 `np.unique` 一致 ═══
+        `registry._layer_id` / `ltype_id` / `type_id` 依赖「id = 该名字在
+        字典序里的位置」。`np.searchsorted(u, col)` 给出的正是这个位置
+        （`u` 自己就是 `np.unique` 的结果），所以换成这条路径后
+        `layer_names[id]` 的取值不变。**改实现时务必保住这一点**，
+        否则图层映射会静默错位。
         """
         if col.size == 0:
             return np.zeros(0, dtype=np.int32), []
-        uniq, inv = np.unique(col, return_inverse=True)
+        first = col[0]
+        if (col == first).all():
+            return np.zeros(col.size, dtype=np.int32), \
+                [first.decode("utf-8", "replace")]
+        uniq = np.unique(col)
+        ids = np.searchsorted(uniq, col).astype(np.int32)
         names = [u.decode("utf-8", "replace") for u in uniq.tolist()]
-        return inv.astype(np.int32), names
+        return ids, names
 
     def layer_ids(self) -> tuple[np.ndarray, list[str]]:
         return self.intern(self.layers)
@@ -561,9 +608,10 @@ def read_entities(path: str | Path, progress=None, cancel=None) -> FastEntities:
     _stage(0.30, "读取公共属性")
 
     # ---- 公共属性 ----
-    handles = attr_str(ts, 5, b"", 24)
-    layers = attr_str(ts, 8, b"0", 64)
-    ltypes = attr_str(ts, 6, b"BYLAYER", 64)
+    # 宽度不写死：图层/线型/句柄/类型都按实际最大长度定宽（P-3b）。
+    handles = attr_str(ts, 5, b"")
+    layers = attr_str(ts, 8, b"0")
+    ltypes = attr_str(ts, 6, b"BYLAYER")
     colors = attr(ts, 62, np.int32)
     colors[colors == 0] = 256                    # 缺省 = BYLAYER
     lw = attr(ts, 370, np.int32)
@@ -574,7 +622,17 @@ def read_entities(path: str | Path, progress=None, cancel=None) -> FastEntities:
     y20 = attr(ts, 20, np.float64)
     x11 = attr(ts, 11, np.float64)              # LINE 终点 / ELLIPSE 长轴向量
     y21 = attr(ts, 21, np.float64)
-    r40 = attr(ts, 40, np.float64)              # CIRCLE/ARC 半径 / ELLIPSE 短长轴比
+    r40 = attr(ts, 40, np.float64)              # CIRCLE/ARC 半径 / ELLIPSE 短长轴比 / TEXT 字高
+
+    # ---- 组码 50/51：算一次，三处复用（P-3a） ----
+    # ═══ 为什么缓存的是「数组」而不是「语义」 ═══
+    # 组码 50 同时服务两个互不相干的用途：ARC 的起角（需转弧度）与
+    # TEXT 的旋转（保持度）。两者取值相同只是**巧合**（DXF 里都用组码 50
+    # 表示角度），不是同一语义。所以这里缓存原始「度」值，弧度换算
+    # 仍按各自的掩码单独做 —— 否则非 ARC 行的弧度值会污染文字旋转。
+    # 组码 40 同理：既是 CIRCLE/ARC 半径，又是 TEXT 字高。
+    r50 = attr(ts, 50, np.float64)              # ARC 起角（度）/ TEXT 旋转（度）
+    r51 = attr(ts, 51, np.float64)              # ARC 终角（度）
 
     aabb = np.zeros((n, 4), dtype=np.float64)
 
@@ -607,8 +665,8 @@ def read_entities(path: str | Path, progress=None, cancel=None) -> FastEntities:
     # ARC：端点 + 落在弧内的象限点
     if is_arc.any():
         m = is_arc
-        a0 = np.radians(attr(ts, 50, np.float64)[m])
-        a1 = np.radians(attr(ts, 51, np.float64)[m])
+        a0 = np.radians(r50[m])
+        a1 = np.radians(r51[m])
         cx, cy, rr = x10[m], y20[m], r40[m]
         aabb[m] = _arc_extent(cx, cy, rr, a0, a1)
 
@@ -711,15 +769,15 @@ def read_entities(path: str | Path, progress=None, cancel=None) -> FastEntities:
                         aabb=aabb, fallback=fallback, src=src,
                         raw=ts_all.raw,
                         p0x=x10, p0y=y20, p1x=x11, p1y=y21, radius=r40,
-                        a0=attr(ts, 50, np.float64),
-                        a1=attr(ts, 51, np.float64),
+                        a0=r50,
+                        a1=r51,
                         vert_x=vert_x, vert_y=vert_y, vert_b=vert_b,
                         vert_off=vert_off, vert_closed=vert_closed,
                         lwp_slot=lwp_slot, poly_slot=poly_slot,
                         sub=sub,
                         text=_text_values(ts, is_txt | is_mtxt),
-                        t_height=attr(ts, 40, np.float64),
-                        t_rot=attr(ts, 50, np.float64),
+                        t_height=r40,
+                        t_rot=r50,
                         t_halign=attr(ts, 72, np.int32),
                         t_valign=attr(ts, 73, np.int32),
                         t_attach=attr(ts, 71, np.int32),

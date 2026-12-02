@@ -293,10 +293,19 @@ class SnapEngine:
         n = len(doc.fast)
         if rows.size:
             rows = rows[(rows >= 0) & (rows < n)]
-        dead = doc.dead_rows
-        if dead and rows.size:
-            rows = rows[~np.isin(rows, np.fromiter(dead, dtype=np.int64,
-                                                   count=len(dead)))]
+        if rows.size and doc.dead_rows:
+            # 用空间索引里的缓存数组：`doc.dead_rows` 是 set，每次调用
+            # `np.fromiter(dead, ...)` 重建 100k int64 要 7ms，而这是捕捉
+            # 热路径——鼠标每动一次就付一次（P-5）。`dead_array()` 只在
+            # 删除集真的变了之后重建。
+            sp = getattr(doc, "spatial", None)
+            if sp is not None:
+                dead_arr = sp.dead_array()
+            else:
+                dead = doc.dead_rows
+                dead_arr = np.fromiter(dead, dtype=np.int64, count=len(dead))
+            if dead_arr.size:
+                rows = rows[~np.isin(rows, dead_arr)]
         if rows.size <= 1:
             return rows.tolist()
 

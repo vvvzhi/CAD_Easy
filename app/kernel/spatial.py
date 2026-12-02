@@ -43,11 +43,34 @@ class SpatialIndex:
         # ≤30ms。这里把改动条目的 AABB 单独存一份，查询时合并结果。
         # 代价是查询多一点开销（实测 100 条 overlay 时 0.48→0.91ms，
         # 仍在 18ms 帧预算内），换来编辑 O(1)。
+        #
+        # ═══ 槽号不是恒定的：删除只标墓碑，惰性压缩（P-5） ═══
+        # 早先 `_drop_override` 每删一条就 `keep` 掩码重建整份数组，再重建
+        # 整张 `_over_map`——O(k) per 删除，删 k 条就是 O(k²)。实测
+        # （docs/REVIEW_2026-12.md P-5）：
+        #
+        #     删 100 条  1.5ms      删 1000 条  88.5ms
+        #     删 500 条 22.6ms      删 2000 条 344.4ms
+        #
+        # 比值持续翻倍 = 典型 O(k²)，用户感知为「框选移动一片再删掉，卡一下」。
+        # 现在删除只做两件事：`_over_alive[slot] = False`（O(1)）和从
+        # `_over_map` 里摘掉；`_over_free.size > 4 × alive` 时才整体压缩一次，
+        # 摊还到每次删除是 O(1)。查询用 `_over_alive` 掩码过滤。
         self._over_free: np.ndarray = np.zeros(0, dtype=np.int64)
         self._over_box: np.ndarray = np.zeros((0, 4), dtype=np.float64)
         self._over_map: dict[int, int] = {}
+        #: 每个槽是否仍有效（False = 墓碑，等待惰性压缩）
+        self._over_alive: np.ndarray = np.zeros(0, dtype=bool)
+        #: 已分配的槽数（含墓碑），也是下一个新槽的下标
+        self._over_used: int = 0
+        #: 存活槽计数，压缩阈值判定用
+        self._over_n_alive: int = 0
         #: 已删除的条目（逻辑删除，查询时排除）
         self._dead: set[int] = set()
+        #: `_dead` 的 numpy 缓存（`dead_array` 的产物），set 一变就置 None。
+        #: 每次查询都 `np.fromiter(dead)` 重建 100k 数组要 7ms——捕捉热路径
+        #: 鼠标每动一次就付一次（P-5 实测 7.05ms → 1.75ms）。
+        self._dead_arr: np.ndarray | None = None
 
     # ------------------------------------------------------------ 构建
 
@@ -140,32 +163,103 @@ class SpatialIndex:
         box = np.asarray(aabb, dtype=np.float64).reshape(4)
         slot = self._over_map.get(index)
         if slot is None:
-            slot = self._over_free.size
-            self._over_free = np.append(self._over_free, np.int64(index))
-            self._over_box = (np.vstack([self._over_box, box[None, :]])
-                              if self._over_box.size else box[None, :].copy())
+            slot = self._over_used
+            # 容量按倍数增长，避免每次 append 都整份复制（P-6：3000 次
+            # add_override 用 `np.append` 实测 33ms，全是重新分配）。
+            if slot >= self._over_free.size:
+                self._reserve_overlay(slot + 1)
+            self._over_used = slot + 1
+            self._over_free[slot] = index
+            self._over_box[slot] = box
+            self._over_alive[slot] = True
             self._over_map[index] = slot
+            self._over_n_alive += 1
         else:
             self._over_box[slot] = box
+            if not self._over_alive[slot]:
+                self._over_alive[slot] = True
+                self._over_n_alive += 1
         self._dead.discard(index)
+        self._dead_arr = None
+
+    def _reserve_overlay(self, need: int) -> None:
+        """把 overlay 容量扩到至少 `need`（按 2 倍增长，摊还 O(1)）。"""
+        cap = self._over_free.size
+        if cap >= need:
+            return
+        new = max(8, cap * 2, need)
+        free = np.zeros(new, dtype=np.int64)
+        box = np.zeros((new, 4), dtype=np.float64)
+        alive = np.zeros(new, dtype=bool)
+        if self._over_used:
+            free[:self._over_used] = self._over_free[:self._over_used]
+            box[:self._over_used] = self._over_box[:self._over_used]
+            alive[:self._over_used] = self._over_alive[:self._over_used]
+        self._over_free = free
+        self._over_box = box
+        self._over_alive = alive
 
     def remove_override(self, index: int) -> None:
         """撤销某条目的覆盖（删除实体时用）。"""
         self._dead.add(index)
+        self._dead_arr = None
         self._drop_override(index)
 
     def _drop_override(self, index: int) -> None:
-        """仅移除覆盖记录，不改 dead 状态。"""
+        """仅移除覆盖记录，不改 dead 状态。O(1)（墓碑 + 惰性压缩）。
+
+        ═══ 为什么不立刻压缩 ═══
+        立刻压缩要重建 `_over_free`/`_over_box` 并重排整张 `_over_map`，
+        删 k 条就是 O(k²)（2000 条实测 344ms）。标墓碑只是两次写入；
+        槽位浪费到「墓碑超过存活数 3 倍」时才整体压缩一次，摊还 O(1)。
+        压缩后槽号全变，所以 `_over_map` 必须整表重建——但那时只做一次。
+        """
         slot = self._over_map.pop(index, None)
         if slot is None:
             return
-        keep = np.ones(self._over_free.size, dtype=bool)
-        keep[slot] = False
-        self._over_free = self._over_free[keep]
-        self._over_box = self._over_box[keep]
-        # 重建下标映射（槽号变了）
+        if self._over_alive[slot]:
+            self._over_alive[slot] = False
+            self._over_n_alive -= 1
+        # 惰性压缩：有效槽不足 1/4 时整体重排。阈值取 4 倍是为了让压缩
+        # 成本（O(used)）摊到每次删除后仍是常数级——每次删除最多使
+        # used 减 1，压缩一次至少要 3 次删除才不会立刻再触发。
+        used = self._over_used
+        if used >= 8 and self._over_n_alive * 4 <= used:
+            self._compact_overlay()
+
+    def _compact_overlay(self) -> None:
+        """把存活槽压到前段，重建槽号映射。仅在墓碑过半时调用。"""
+        alive = self._over_alive[:self._over_used]
+        if self._over_n_alive == 0:
+            self._over_free = np.zeros(0, dtype=np.int64)
+            self._over_box = np.zeros((0, 4), dtype=np.float64)
+            self._over_alive = np.zeros(0, dtype=bool)
+            self._over_used = 0
+            self._over_map.clear()
+            return
+        keep = np.flatnonzero(alive)
+        self._over_free = self._over_free[keep].copy()
+        self._over_box = self._over_box[keep].copy()
+        self._over_alive = np.ones(keep.size, dtype=bool)
+        self._over_used = keep.size
         self._over_map = {int(f): k
                           for k, f in enumerate(self._over_free.tolist())}
+        self._over_n_alive = keep.size
+
+    def dead_array(self) -> np.ndarray:
+        """已删除行号的 int64 数组（按需构建，缓存到 `_dead` 变化为止）。
+
+        调用方不要修改返回值——它是共享缓存。
+        """
+        arr = self._dead_arr
+        if arr is None:
+            if not self._dead:
+                arr = np.zeros(0, dtype=np.int64)
+            else:
+                arr = np.fromiter(self._dead, dtype=np.int64,
+                                  count=len(self._dead))
+            self._dead_arr = arr
+        return arr
 
     def sync_rows(self, aabbs: np.ndarray, rows, dead_rows=None) -> None:
         """把一批行的当前 AABB 同步到覆盖层。
@@ -180,10 +274,12 @@ class SpatialIndex:
             i = int(r)
             if i < 0 or i >= len(aabbs):
                 self._dead.discard(i)
+                self._dead_arr = None
                 self._drop_override(i)
                 continue
             if i in dead:
                 self._dead.add(i)
+                self._dead_arr = None
                 self._drop_override(i)
                 continue
             self.add_override(i, aabbs[i])
@@ -191,30 +287,38 @@ class SpatialIndex:
     def _merge_overlay(self, base: np.ndarray, xmin: float, ymin: float,
                        xmax: float, ymax: float) -> np.ndarray:
         """把 overlay 命中的条目并入查询结果，并剔除已删除的条目。"""
-        dead = self._dead
-        if self._over_free.size:
-            ob = self._over_box
+        used = self._over_used
+        if used:
+            ob = self._over_box[:used]
             m = ((ob[:, 0] <= xmax) & (ob[:, 2] >= xmin)
                  & (ob[:, 1] <= ymax) & (ob[:, 3] >= ymin))
+            if self._over_n_alive < used:
+                # 有墓碑：把已删除的槽一并排除（墓碑的 box 是陈旧值，
+                # 但可能仍与该矩形相交，必须显式筛掉）。
+                m &= self._over_alive[:used]
             if m.any():
-                extra = self._over_free[m].astype(np.int64)
-                if dead:
-                    extra = extra[~np.isin(extra, np.fromiter(
-                        dead, dtype=np.int64, count=len(dead)))]
+                extra = self._over_free[:used][m].astype(np.int64)
+                if self._dead:
+                    extra = extra[~np.isin(extra, self.dead_array())]
                 if extra.size:
                     base = np.union1d(base.astype(np.int64), extra) \
                         if base.size else extra
-        if dead and base.size:
-            base = base[~np.isin(base.astype(np.int64), np.fromiter(
-                dead, dtype=np.int64, count=len(dead)))]
-        return base.astype(np.int32 if base.size else np.int32)
+        if self._dead and base.size:
+            # `dead_array()` 有缓存：100k 删除集重建一次 2.9ms，
+            # 每次查询都重建就是 7ms（捕捉热路径每帧一次）。
+            base = base[~np.isin(base.astype(np.int64), self.dead_array())]
+        return base.astype(np.int32, copy=False)
 
     def clear_overrides(self) -> None:
         """全量重建后调用（覆盖已经写进主索引）。"""
         self._over_free = np.zeros(0, dtype=np.int64)
         self._over_box = np.zeros((0, 4), dtype=np.float64)
+        self._over_alive = np.zeros(0, dtype=bool)
+        self._over_used = 0
+        self._over_n_alive = 0
         self._over_map.clear()
         self._dead.clear()
+        self._dead_arr = None
 
     def query_bruteforce(self, xmin: float, ymin: float, xmax: float, ymax: float) -> np.ndarray:
         """线性扫描（测试用，验证 R-tree 正确性）。"""

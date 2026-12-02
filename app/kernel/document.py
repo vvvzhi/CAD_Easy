@@ -423,6 +423,29 @@ class Document:
             self._dead_rows = dead
         return dead
 
+    def dead_mask(self, n: int) -> np.ndarray:
+        """`(n,)` bool 掩码，True = 已删除。结果带缓存，删除集变了才重建。
+
+        ═══ 为什么不按 `len(dead)` 判失效 ═══
+        「删 1 条 → 撤销 → 删另一条」后 `len` 又回到 1，按长度判会命中
+        上一份陈旧掩码（里面是**另一行**）。所以用单调自增的版本号，
+        由 `mark_dead` / `unmark_dead` 各自 +1。
+        """
+        n = int(n)
+        rev = getattr(self, "_dead_rev", 0)
+        cache = getattr(self, "_dead_mask_cache", None)
+        if cache is not None and cache[0] == n and cache[1] == rev:
+            return cache[2]
+        m = np.zeros(n, dtype=bool)
+        dead = getattr(self, "_dead_rows", None)
+        if dead:
+            idx = np.fromiter((r for r in dead if 0 <= r < n),
+                              dtype=np.int64, count=len(dead))
+            if idx.size:
+                m[idx] = True
+        self._dead_mask_cache = (n, rev, m)
+        return m
+
     def is_dead_row(self, row: int) -> bool:
         """该行是否已被逻辑删除（渲染/选择/捕捉都必须跳过）。"""
         dead = getattr(self, "_dead_rows", None)
@@ -439,8 +462,10 @@ class Document:
                 dead.add(i)
                 newly.append(i)
             if sp is not None:
-                sp._dead.add(i)
-                sp._drop_override(i)
+                sp.remove_override(i)
+        if newly:
+            # 掩码缓存失效（`dead_mask` 的回调）
+            self._dead_rev = getattr(self, "_dead_rev", 0) + 1
         return newly
 
     def unmark_dead(self, rows) -> None:
@@ -448,15 +473,21 @@ class Document:
         dead = self.dead_rows
         sp = getattr(self, "spatial", None)
         F = getattr(getattr(self, "fast", None), "aabb", None)
+        changed = False
         for r in rows:
             i = int(r)
-            dead.discard(i)
+            if i in dead:
+                dead.discard(i)
+                changed = True
             if sp is not None:
-                sp._dead.discard(i)
                 if F is not None and 0 <= i < len(F):
                     sp.add_override(i, F[i])
                 else:
+                    sp._dead.discard(i)
+                    sp._dead_arr = None
                     sp._drop_override(i)
+        if changed:
+            self._dead_rev = getattr(self, "_dead_rev", 0) + 1
 
     def save(self, path: str | Path | None = None, progress=None,
              cancel=None, dwg_version: str | None = None) -> Path:

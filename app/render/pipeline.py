@@ -72,7 +72,15 @@ def _dead_mask(doc, n: int) -> np.ndarray:
     G3 的删除是逻辑删除（`Document._dead_rows`）：行还在列式数组里，
     但不再画、不再命中、保存时也不写出。物理删除会打乱所有行号，
     而撤销要能精确还原行号——逻辑删除让「撤销删除」只是清一个集合。
+
+    真正的实现在 `Document.dead_mask()`：它带缓存，删除集不变时直接返回
+    上一份数组。这里只保留一行转调，避免 `build()` 与 `rebuild_rows()`
+    各建一份（早先 100k 删除时每次 2.9ms）。
     """
+    fn = getattr(doc, "dead_mask", None)
+    if fn is not None:
+        return fn(n)
+    # 兜底：不接受 `dead_mask` 的旧式文档对象（测试里的假 doc）。
     dead = doc.dead_rows
     if not dead:
         return np.zeros(n, dtype=bool)
@@ -657,6 +665,9 @@ class TileGrid:
         # 这里选择"按 AABB 相交复制"，因为平移时只要瓦片可见就必须有几何。
         # 重复绘制被瓦片裁剪框消除，但统计必须用 own_flat。
         rows_rep = np.repeat(np.arange(n, dtype=np.int64), counts)
+        # 瓦片号 → Tile 的映射，供下面的主归属计数复用（`rows_rep` 为空时
+        # 也要存在，否则 `.get()` 会 NameError）。
+        flat_to_tile: dict[int, Tile] = {}
         if rows_rep.size:
             starts = np.cumsum(counts) - counts
             local = (np.arange(rows_rep.size, dtype=np.int64)
@@ -671,30 +682,53 @@ class TileGrid:
 
             uniq, first = np.unique(flat, return_index=True)
             cuts = np.append(first, flat.size)
+            keys_list = []
             for gi, k in enumerate(uniq.tolist()):
                 s, e = int(cuts[gi]), int(cuts[gi + 1])
                 key = (int(k // ny_enc + tx0g), int(k % ny_enc + ty0g))
                 tile = Tile(tx=key[0], ty=key[1])
                 tile.rows = rows_rep[s:e]
                 self.tiles[key] = tile
-                for r in tile.rows.tolist():
-                    self.entity_to_tile[r] = key
+                flat_to_tile[int(k)] = tile
+                keys_list.append(key)
+            # ═══ 实体 → 主瓦片映射：批量填，不逐行 dict 写 ═══
+            # 原先 `for r in tile.rows.tolist(): entity_to_tile[r] = key`
+            # 是 200k 次 Python 循环（实测 38ms），而 dict 插入本身
+            # 只占其中约 1/3，剩下全是循环与元组重复构造。这里把
+            # 「每行属于哪个瓦片」算成一个 numpy 索引（C 层），再用
+            # 一次 `dict(zip(...))` 建表。
+            if uniq.size:
+                per_row = np.repeat(np.arange(uniq.size, dtype=np.int64),
+                                    np.diff(cuts))
+                key_arr = np.empty(uniq.size, dtype=object)
+                key_arr[:] = keys_list
+                self.entity_to_tile = dict(
+                    zip(rows_rep.tolist(), key_arr[per_row].tolist()))
 
         # ---------- 主归属计数（实体可能被复制到多个瓦片，统计不能重复） ----------
         big_rows = np.nonzero(big)[0]
-        own_keys = own_flat
         style_of = (reg.colors.astype(np.int64) << 32) | reg.layer_ids.astype(np.int64)
-        for (tx, ty), tile in self.tiles.items():
-            k = (tx - tx0g) * ny_enc + (ty - ty0g)
-            sel = own_keys == k
-            if not sel.any():
-                continue
-            keys, cnts = np.unique(style_of[sel], return_counts=True)
-            tile.primary_counts = {
-                # style_of 打包为 (color << 32) | layer_id
-                (int(kk >> 32), int(kk & 0xFFFFFFFF)): int(c)
-                for kk, c in zip(keys.tolist(), cnts.tolist())
-            }
+        # ═══ 一次分组算完所有瓦片的计数，不逐瓦片跑 200k 比较 ═══
+        # 原先 `for tile: sel = own_keys == k` 是 176 次 × 200k 元素布尔
+        # 与（实测 39ms）。这里把 (主瓦片号, 样式) 打成一个整数键，
+        # 一次 `np.unique(return_counts)` 就得出全部 (tile, style, count)。
+        #
+        # 打包位宽：style_of = (color << 32) | layer_id，color ≤ 256
+        # （最大 2^8），所以 style_of < 2^41；主瓦片号 < 2^23（编码网格
+        # 只有几百格）。`(own << 41) | style` 在 int64 里不会溢出。
+        valid = own_flat >= 0
+        if valid.any():
+            ow = own_flat[valid].astype(np.int64)
+            packed = (ow << 41) | style_of[valid]
+            comb, cnts = np.unique(packed, return_counts=True)
+            for cc, cn_ in zip(comb.tolist(), cnts.tolist()):
+                k = int(cc >> 41)
+                st = int(cc & ((1 << 41) - 1))
+                tile = flat_to_tile.get(k)
+                if tile is None:
+                    continue
+                tile.primary_counts[(int(st >> 32),
+                                     int(st & 0xFFFFFFFF))] = int(cn_)
 
         # ---------- 生成几何（每实体一次） ----------
         builder.set_scale(1.0)      # 世界坐标几何，与缩放无关
@@ -718,6 +752,7 @@ class TileGrid:
         # 前提设计的（见 fast_geom 文档串）。
         from ..render.fast_geom import text_path
         from ..render.fast_sub import emit_sub_row
+        from ..render.fast_sub import SUB_FILL as _SUB_FILL
         from ..render.text_layer import plain_text
 
         def emit_into(dest: QPainterPath, r: int) -> bool:
@@ -926,6 +961,32 @@ class TileGrid:
         # `_collect_texts` 要的是**数组**（做掩码），不是 list
         kind_l_arr = fast_kind
 
+        # ═══ 填充通道按需启用（P-2a） ═══
+        # `_build_chunk` 对每个成员**同时**调 `emit_into` 与 `emit_fill`，
+        # 于是 200k 实体被走两遍（实测两者各 221,271 次）。而 `emit_fill`
+        # 对绝大多数行第一句就 `return False`，白白付了一次函数调用、
+        # 一次 `kind_l[r]` 取下标，以及每分片一个 `QPainterPath()`。
+        #
+        # 判据：`SUB_FILL` 只能由 `fast_expand` 展开实心 HATCH 产生
+        # （`builder.fill()` 全项目只有 `app/io/fast_expand.py` 一处调用）。
+        # 所以：
+        #   没有 `sub`                → 一定没有填充
+        #   `sub.kind` 里无 SUB_FILL  → 没有填充（INSERT/DIMENSION/SPLINE
+        #                               也会建 `sub`，但它们不产生填充）
+        # 一次向量比较约 0.5ms，远低于它省下的开销。
+        #
+        # 慢路径（`Document.open`，kind_l is None）无法提前判定——真实
+        # HATCH 的边界要经 `ezdxf.path.from_hatch_boundary_path` 才算得
+        # 出来，所以那边恒传真值。
+        # 增量重填走 `self._emit_fill`，与本值同源（见下方赋值）。
+        fill_emit = emit_fill_into
+        if kind_l is not None:
+            S_all = F.sub if F is not None else None
+            if S_all is None or S_all.kind.size == 0:
+                fill_emit = None
+            elif not bool((S_all.kind == _SUB_FILL).any()):
+                fill_emit = None
+
         def fill_tile(tile: Tile) -> None:
             """按**分片**构建一块瓦片的几何。
 
@@ -974,7 +1035,7 @@ class TileGrid:
                 pths, pts, fls = _build_chunk(
                     emit_into, rows[idx], b_all[idx],
                     c_all[idx], ld_all[idx], cx[idx], cy[idx],
-                    emit_fill=emit_fill_into)
+                    emit_fill=fill_emit)
                 tile.chunks.append(pths)
                 tile.chunk_pts.append(pts)
                 tile.fill_chunks.append(fls)
@@ -984,6 +1045,11 @@ class TileGrid:
         # 供增量重建复用：把「按本瓦片成员填几何」这件事收成一个方法，
         # 免得 build() 与 rebuild_rows() 长出两份会逐渐分叉的实现。
         self._emit_into = emit_into
+        # 增量重填**不用** P-2a 的裁剪结果，恒传 `emit_fill_into`：
+        # 那一侧只处理 ≤INCREMENTAL_MAX_ROWS 个脏行（几十个），
+        # 逐行调 `emit_fill` 的成本可忽略；而裁错了会让「新画一个实心
+        # HATCH」在下一帧消失（它的 `sub` 要等重新展开才有 SUB_FILL）。
+        # 全量 build 才是 200k×2 次调用的地方，收益在那里。
         self._emit_fill = emit_fill_into
         self._bucket_of = bucket_idx
         self._doc_ref = doc
@@ -1012,13 +1078,16 @@ class TileGrid:
                 wrote = True
             # 超大实心填充（跨越十几个瓦片的整层地面）也必须能画出来，
             # 否则它在缩小视图里彻底消失——那是最容易被当成「丢数据」的症状。
-            fd = buckets_fill[b]
-            fcur = fd.get(style)
-            if fcur is None:
-                fcur = QPainterPath()
-            if emit_fill_into(fcur, r):
-                wrote = True
-                fd[style] = fcur
+            # 与 `_build_chunk` 同一条判据：`fill_emit is None` 表示
+            # 全图根本没有实心填充，这里也不必逐行调。
+            if fill_emit is not None:
+                fd = buckets_fill[b]
+                fcur = fd.get(style)
+                if fcur is None:
+                    fcur = QPainterPath()
+                if fill_emit(fcur, r):
+                    wrote = True
+                    fd[style] = fcur
             if not wrote:
                 continue
             if fresh and not cur.isEmpty():

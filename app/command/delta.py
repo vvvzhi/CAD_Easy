@@ -351,6 +351,9 @@ def _truncate_registry(doc, n: int) -> None:
         if dead_sp:
             for k in [k for k in dead_sp if k >= n]:
                 dead_sp.discard(k)
+        # `_dead` 被就地增删，必须让 `dead_array()` 的缓存失效，
+        # 否则查询会继续拿旧的 int64 数组（含已丢弃的行号）。
+        sp._dead_arr = None
 
 
 class UndoStack:
