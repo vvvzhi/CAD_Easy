@@ -1,0 +1,14 @@
+ezdxf>=1.4.5,<2
+PySide6>=6.12,<7
+numpy>=1.26
+
+# 可选：GitHub 不可达时用清华源安装
+#   pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+# ---------------------------------------------------------------- 外部依赖
+# DWG 读写依赖 ODA File Converter（不是 Python 包，需单独安装）：
+#   https://www.opendesign.com/guestfiles/oda_file_converter
+# 默认查找位置：
+#   C:\Program Files\ODA\ODAFileConverter *\ODAFileConverter.exe
+# 找不到时 DWG 打开/保存会明确报错，DXF 不受影响。
+# 可用环境变量 ODA_FILE_CONVERTER 指定完整路径。
