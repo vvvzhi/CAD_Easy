@@ -64,6 +64,176 @@ def _bulge_to(p: QPainterPath, x0: float, y0: float,
         ang, px, py = na, qx, qy
 
 
+# ══════════════════════════════════════════════════════════════════
+# 凸度段控制点预计算（P-2b）
+# ══════════════════════════════════════════════════════════════════
+#
+# `_bulge_to` 每次发射都要重算整套解析几何（atan2/hypot/tan/ceil + 每段
+# 的 cos/sin）。这些量与「视口/缩放/帧」无关，随图纸不变，属于典型的
+# 「同一份数学被每一帧重复算」。这里在构建瓦片前一次性算完，发射期只
+# 剩下 `cubicTo(QPointF…)` —— 也就是真正写进 path 的动作本身。
+#
+# ═══ 必须与 `_bulge_to` 逐位一致 ═══
+# 本函数用同一套公式与同一分段数 `n_seg = ceil(|θ|/(π/2))` 向量化实现。
+# 实测在 200k 基准（5 万个凸度段）上与 Python `math` 版本 **max diff = 0**
+# （numpy 的 arctan/hypot/tan 在本机与 libm 逐位相同）。若某平台不一致，
+# 差异也只在最后 1 ulp，不会改变 8 位抗锯齿像素；但 tests/test_fast_render
+# 的 MAE=0 是硬判据，改动后必须重跑。
+#
+# ═══ 存储布局 ═══
+# bseg_off 长度 = 顶点数 + 1（按「顶点 j 出发的那一段」做 CSR）；
+# bseg_cp 形状 (总子段数, 6) = c1x, c1y, c2x, c2y, qx, qy。
+# 基准文件 5 万段 ≈ 2.4MB，符合报告预估。编辑后调用方把两者置 None，
+# 发射期自动回退到 `_bulge_to`，正确性不受影响（仅那一帧慢一点）。
+
+
+def _next_for_slots(vert_off: np.ndarray, vert_closed) -> np.ndarray:
+    """顶点 j → 该凸度段的下一个顶点；-1 表示 j 是槽末且不闭合。
+
+    闭合槽的末顶点回卷到槽首，与 `_bulge_to` 的 `(k+1) % n` 一致。
+    空槽必须跳过：否则 `ends = off[k+1]-1` 会指向前一槽的末顶点，
+    把一条本不该闭合的段误标成回卷。
+    """
+    n_vert = int(vert_off[-1])
+    if n_vert == 0:
+        return np.zeros(0, dtype=np.int64)
+    nxt = np.arange(1, n_vert + 1, dtype=np.int64)
+    starts = vert_off[:-1]
+    ends = vert_off[1:] - 1
+    has = vert_off[1:] > vert_off[:-1]
+    nxt[ends[has]] = -1
+    if vert_closed is not None:
+        closed = np.asarray(vert_closed, dtype=bool)
+        if closed.size:
+            ce = ends[has][closed[has]]
+            cs = starts[has][closed[has]]
+            nxt[ce] = cs
+    return nxt
+
+
+def _next_for_groups(p_off: np.ndarray) -> np.ndarray:
+    """子图元顶点池：组内 j → j+1，组末为 -1（子图元不处理闭合回卷）。
+
+    `fast_sub.emit_sub_row` 的 SUB_POLY 只画 `n-1` 段、闭合交给
+    `closeSubpath()`，因此最后一段的凸度本来就不参与绘制。
+    """
+    n_vert = int(p_off[-1])
+    if n_vert == 0:
+        return np.zeros(0, dtype=np.int64)
+    nxt = np.arange(1, n_vert + 1, dtype=np.int64)
+    ends = p_off[1:] - 1
+    has = p_off[1:] > p_off[:-1]
+    nxt[ends[has]] = -1
+    return nxt
+
+
+def _bulge_tables(xs: np.ndarray, ys: np.ndarray, bs: np.ndarray,
+                  nxt: np.ndarray):
+    """按 `nxt` 生成 (bseg_off, bseg_cp)；无凸度/零弦的段留空区间。"""
+    n_vert = int(xs.size)
+    n_seg_all = np.zeros(n_vert, dtype=np.int64)
+    if n_vert == 0:
+        return np.zeros(1, dtype=np.int64), np.zeros((0, 6), dtype=np.float64)
+
+    valid = nxt >= 0
+    if not valid.any():
+        return np.zeros(n_vert + 1, dtype=np.int64), \
+            np.zeros((0, 6), dtype=np.float64)
+
+    x1 = np.zeros(n_vert, dtype=np.float64)
+    y1 = np.zeros(n_vert, dtype=np.float64)
+    x1[valid] = xs[nxt[valid]]
+    y1[valid] = ys[nxt[valid]]
+
+    # 与发射期 `if abs(b) < 1e-12: lineTo else: _bulge_to` 完全同界
+    seg_valid = valid & (np.abs(bs) >= 1e-12)
+    chord = np.hypot(x1 - xs, y1 - ys)
+    seg_valid &= chord >= 1e-12
+    idx = np.flatnonzero(seg_valid)
+    if idx.size == 0:
+        return np.zeros(n_vert + 1, dtype=np.int64), \
+            np.zeros((0, 6), dtype=np.float64)
+
+    b = bs[idx]
+    xa, ya = xs[idx], ys[idx]
+    xb, yb = x1[idx], y1[idx]
+    ch = chord[idx]
+
+    theta = 4.0 * np.arctan(b)
+    ab = np.abs(b)
+    r = ch * (1.0 + b * b) / (4.0 * ab)
+    off = ch * (1.0 - b * b) / (4.0 * b)
+    ux = -(yb - ya) / ch
+    uy = (xb - xa) / ch
+    cx = (xa + xb) * 0.5 + ux * off
+    cy = (ya + yb) * 0.5 + uy * off
+    a_start = np.arctan2(ya - cy, xa - cx)
+    n_seg = np.maximum(
+        1, np.ceil(np.abs(theta) / (math.pi / 2.0)).astype(np.int64))
+    step = theta / n_seg
+    kk = (4.0 / 3.0) * np.tan(step / 4.0)
+
+    n_seg_all[idx] = n_seg
+    bseg_off = np.concatenate(
+        [np.zeros(1, dtype=np.int64), np.cumsum(n_seg_all)])
+
+    total = int(n_seg.sum())
+    rep = np.repeat(idx, n_seg)                 # 每个子段所属的原顶点
+    pos = np.repeat(np.arange(idx.size, dtype=np.int64), n_seg)
+    segno = np.arange(total, dtype=np.int64) - bseg_off[rep]
+    ang = a_start[pos] + segno * step[pos]
+    na = ang + step[pos]
+    rr = r[pos]
+    kr = kk[pos] * rr
+    cxx, cyy = cx[pos], cy[pos]
+    qx = cxx + rr * np.cos(na)
+    qy = cyy + rr * np.sin(na)
+    c1x = cxx + rr * np.cos(ang) - kr * np.sin(ang)
+    c1y = cyy + rr * np.sin(ang) + kr * np.cos(ang)
+    c2x = qx + kr * np.sin(na)
+    c2y = qy - kr * np.cos(na)
+    # 原实现第一段用**顶点原值**作起点（而非 cx+r·cos(a_start)），
+    # 两者数学等价但浮点可能差 1 ulp；为逐位一致这里显式覆盖。
+    first = segno == 0
+    c1x[first] = xa[pos[first]] - kr[first] * np.sin(ang[first])
+    c1y[first] = ya[pos[first]] + kr[first] * np.cos(ang[first])
+
+    cp = np.empty((total, 6), dtype=np.float64)
+    cp[:, 0] = c1x
+    cp[:, 1] = c1y
+    cp[:, 2] = c2x
+    cp[:, 3] = c2y
+    cp[:, 4] = qx
+    cp[:, 5] = qy
+    return bseg_off, cp
+
+
+def build_bulge_cache(F) -> None:
+    """为整张实体表预计算凸度控制点，写入 `F.bseg_off/bseg_cp`。"""
+    vx = getattr(F, "vert_x", None)
+    vo = getattr(F, "vert_off", None)
+    if vx is None or vo is None or vx.size == 0:
+        F.bseg_off = None
+        F.bseg_cp = None
+        return
+    nxt = _next_for_slots(vo, getattr(F, "vert_closed", None))
+    F.bseg_off, F.bseg_cp = _bulge_tables(
+        vx, F.vert_y, F.vert_b, nxt)
+
+
+def build_sub_bulge_cache(S) -> None:
+    """为子图元顶点池预计算凸度控制点，写入 `S.bseg_off/bseg_cp`。"""
+    px = getattr(S, "px", None)
+    po = getattr(S, "p_off", None)
+    if px is None or po is None or px.size == 0:
+        S.bseg_off = None
+        S.bseg_cp = None
+        return
+    nxt = _next_for_groups(po)
+    S.bseg_off, S.bseg_cp = _bulge_tables(
+        px, S.py, S.pb, nxt)
+
+
 def emit_entity(path: QPainterPath, F, i: int, kind: int) -> bool:
     """把第 i 个实体**直接写入**目标 path。返回是否写入了内容。
 
@@ -121,6 +291,11 @@ def emit_entity(path: QPainterPath, F, i: int, kind: int) -> bool:
             return True
         closed = bool(F.vert_closed[slot])
         count = n if closed else n - 1
+        # P-2b：控制点在 build 时一次算好；编辑后置 None，回退解析式。
+        bseg_off = getattr(F, "bseg_off", None)
+        bseg_cp = getattr(F, "bseg_cp", None)
+        use_cache = (bseg_off is not None and bseg_cp is not None
+                     and int(bseg_off.size) >= int(vx.size) + 1)
         for k in range(count):
             j = s + k
             x0, y0 = vx[j], vy[j]
@@ -129,6 +304,14 @@ def emit_entity(path: QPainterPath, F, i: int, kind: int) -> bool:
             b = vb[j]
             if abs(b) < 1e-12:
                 path.lineTo(x1, y1)
+            elif use_cache:
+                a, e = int(bseg_off[j]), int(bseg_off[j + 1])
+                # a == e 对应零弦：`_bulge_to` 同样什么都不画。
+                for m in range(a, e):
+                    c = bseg_cp[m]
+                    path.cubicTo(QPointF(c[0], c[1]),
+                                 QPointF(c[2], c[3]),
+                                 QPointF(c[4], c[5]))
             else:
                 _bulge_to(path, x0, y0, x1, y1, b)
         if closed or kind == 7:

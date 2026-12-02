@@ -439,6 +439,11 @@ class FastEntities:
     vert_b: np.ndarray = None
     vert_off: np.ndarray = None      # (n_slot+1)
     vert_closed: np.ndarray = None   # (n_slot,)
+    #: P-2b：凸度段控制点预计算（None = 未构建 / 编辑后失效）。
+    #: `bseg_off` 长度 = 顶点数+1；`bseg_cp` (总子段数, 6)
+    #: = c1x,c1y,c2x,c2y,qx,qy。见 `render.fast_geom.build_bulge_cache`。
+    bseg_off: np.ndarray = None
+    bseg_cp: np.ndarray = None
     #: 全局行号 → 槽位（-1 = 不是该类型）
     lwp_slot: np.ndarray = None
     poly_slot: np.ndarray = None

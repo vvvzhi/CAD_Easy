@@ -739,6 +739,14 @@ class TileGrid:
         F = getattr(doc, "fast", None)
         fast_kind = None
         if F is not None:
+            # P-2b：凸度控制点与视口无关，整张图只算一次。放在 build()
+            # 而不是解析期，是为了让编辑后的全量重建能自然重算（增量
+            # 重填由 `TileGrid.rebuild_rows` 把缓存置 None 回退解析式）。
+            from ..render.fast_geom import (build_bulge_cache,
+                                            build_sub_bulge_cache)
+            build_bulge_cache(F)
+            if getattr(F, "sub", None) is not None:
+                build_sub_bulge_cache(F.sub)
             # 复用 `sync_kinds` 的增量缓存：它会在追加实体后只补尾部，
             # 而不是每帧全量重算 47ms。
             self.sync_kinds(doc)
@@ -1285,6 +1293,18 @@ class TileGrid:
             return False
         if not self.tiles or self.tile_size <= 0:
             return False
+
+        # P-2b：凸度控制点是顶点列的纯函数。走到这里说明有几何被改过
+        # （增删/移动/夹点/撤销），缓存可能过期；置 None 让下面的重填
+        # 回退到 `_bulge_to`。下次全量 `build()` 会重新生成。
+        F = getattr(doc, "fast", None)
+        if F is not None:
+            F.bseg_off = None
+            F.bseg_cp = None
+            S = getattr(F, "sub", None)
+            if S is not None:
+                S.bseg_off = None
+                S.bseg_cp = None
 
         # 追加实体后，桶号/类型码数组可能短于实体数。必须先补齐：
         # 否则下面 `bucket_l[r]` 直接越界，而越界会被上层当成

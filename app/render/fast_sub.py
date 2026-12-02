@@ -92,6 +92,11 @@ class SubGeom:
     #: 用 Python list 而不是 numpy：文字数量远少于几何（标注里每块
     #: 只有一两条），而定长 `<U` 数组会按**最长**字符串占满全部行。
     txt: list | None = None
+    #: P-2b：凸度段控制点预计算（None = 未构建 / 编辑后失效）。
+    #: 语义与 `fast_geom._bulge_tables` 一致；`emit_sub_row` 命中时
+    #: 直接读控制点，未命中回退到 `_bulge_to`。
+    bseg_off: np.ndarray = None
+    bseg_cp: np.ndarray = None
 
     def __len__(self) -> int:
         return int(self.kind.size)
@@ -462,12 +467,23 @@ def emit_sub_row(path: QPainterPath, S: SubGeom, s: int, e: int) -> bool:
                 # 若把 n-1→0 也显式 lineTo 再 closeSubpath，尾边会被画
                 # 两遍，角点的抗锯齿与慢路径不一致（实测 y=0 处有残差）。
                 count = n - 1
+                bseg_off = getattr(S, "bseg_off", None)
+                bseg_cp = getattr(S, "bseg_cp", None)
+                use_cache = (bseg_off is not None and bseg_cp is not None
+                             and int(bseg_off.size) >= int(xs.size) + 1)
                 for j in range(count):
                     k0 = a + j
                     k1 = a + j + 1
                     bu = pb[k0]
                     if abs(bu) < 1e-12:
                         path.lineTo(xs[k1], ys[k1])
+                    elif use_cache:
+                        c0, c1 = int(bseg_off[k0]), int(bseg_off[k0 + 1])
+                        for m in range(c0, c1):
+                            c = bseg_cp[m]
+                            path.cubicTo(QPointF(c[0], c[1]),
+                                         QPointF(c[2], c[3]),
+                                         QPointF(c[4], c[5]))
                     else:
                         _bulge_to(path, xs[k0], ys[k0], xs[k1], ys[k1], bu)
                 if closed:
