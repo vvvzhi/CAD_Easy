@@ -516,6 +516,9 @@ class Document:
         # ---------- 快速路径 ----------
         if self._can_save_fast():
             src_dxf = self.dxf_path
+            # 追加实体只算一次：字节给写器，长度表给保存后的布局推导。
+            append_text, append_parts = self._append_parts()
+            layout: dict = {}
             if progress:
                 progress(0.15, f"写入 {target.name}")
             try:
@@ -537,10 +540,11 @@ class Document:
                              dirty=self._dirty_mask(),
                              patch=self._make_patch(),
                              drop=self._drop_mask(),
-                             append=self._append_text(),
+                             append=append_text,
                              append_blocks=self._append_blocks_text(),
                              append_records=self._append_records_text(),
-                             raw_transform=self._layer_transform())
+                             raw_transform=self._layer_transform(),
+                             out_layout=layout)
                     _tick(cancel)
                     if progress:
                         progress(-1.0, f"转换为 DWG：{target.name}")
@@ -561,11 +565,14 @@ class Document:
                              dirty=self._dirty_mask(),
                              patch=self._make_patch(),
                              drop=self._drop_mask(),
-                             append=self._append_text(),
+                             append=append_text,
                              append_blocks=self._append_blocks_text(),
                              append_records=self._append_records_text(),
-                             raw_transform=self._layer_transform())
-                self._after_save(target, rebind_path=rebind_path)
+                             raw_transform=self._layer_transform(),
+                             out_layout=layout)
+                self._after_save(target, rebind_path=rebind_path,
+                                 layout=layout or None,
+                                 append_parts=append_parts)
                 if progress:
                     progress(1.0, "已保存")
                 return target
@@ -737,8 +744,13 @@ class Document:
                 return []
             rows = range(n_src, n_now)
         else:
-            mapped = set(int(r) for r in src.rows if 0 <= int(r) < n_now)
-            rows = (r for r in range(n_now) if r not in mapped)
+            # 向量化求「未被任何源条目映射到的行」。旧实现每次保存都建一个
+            # 20 万项的 Python set（约 40ms）；这里用一次 bool 掩码代替。
+            mapped = np.zeros(n_now, dtype=bool)
+            r = src.rows
+            valid = (r >= 0) & (r < n_now)
+            mapped[r[valid]] = True
+            rows = np.flatnonzero(~mapped).tolist()
         # 必须剔掉逻辑删除的行：否则「画一个标注 → 删掉 → 保存」
         # 会把它重新写回文件（追加列表只按行号范围枚举，看不到
         # `_dead_rows`）。实测症状：删了标注，保存成功，重开还在。
@@ -746,15 +758,23 @@ class Document:
         return [r for r in rows if r not in dead]
 
     def _append_text(self) -> bytes | None:
-        """把追加实体序列化成 DXF 标签（没有新增则返回 None）。
+        """把追加实体序列化成 DXF 标签（没有新增则返回 None）。"""
+        return self._append_parts()[0]
+
+    def _append_parts(self) -> tuple[bytes | None, list[tuple[int, int]]]:
+        """把追加实体序列化成 DXF 标签，并返回每条的字节区间。
 
         普通实体走 `append_entities_text`（一次生成标签）；标注**不在**
         那里生成——它的字节在 `DrawCommand` 里就备好了（见
         `_dim_payloads`），这里只要把两类拼起来。
+
+        返回值第二项是 `[(内存行号, 字节长度)]`，顺序与写进 ENTITIES 段
+        的顺序一致。保存后推导新源布局必须用它：追加实体不在源文件里，
+        没有偏移可继承，只能从「追加区起点 + 累计长度」算出来（P-1）。
         """
         rows = self._append_rows()
         if not rows:
-            return None
+            return None, []
         from ..io.fast_write import append_entities_text
 
         store = getattr(self, "_dim_payloads", None) or {}
@@ -765,13 +785,18 @@ class Document:
         # 后者的块名、图案线、节点矢量都不在列式数组里，重建只能造出
         # 一个「看起来对、打开缺定义」的实体。
         plain = [r for r in rows if r not in store and r not in clones]
-        out = b""
+        chunks: list[bytes] = []
+        parts: list[tuple[int, int]] = []
         if plain:
-            out += append_entities_text(self.fast, plain)
+            row_parts: list[tuple[int, int]] = []
+            chunks.append(append_entities_text(self.fast, plain,
+                                               parts=row_parts))
+            parts.extend(row_parts)
         for r in rows:
             blob = clones.get(r)
             if blob:
-                out += blob
+                chunks.append(blob)
+                parts.append((r, len(blob)))
         # 标注的 DIMENSION 实体本身也要写进 ENTITIES 段。
         # ═══ 必须在这里应用 patch ═══
         # 追加行的行号 ≥ 源实体数，`_dirty_mask` 会把它们全部过滤掉
@@ -808,8 +833,11 @@ class Document:
                 from ..io.fast_write import patch_tags
 
                 tags = patch_tags(tags, vals)
-            out += tags
-        return out or None
+            chunks.append(tags)
+            parts.append((r, len(tags)))
+        if not chunks:
+            return None, []
+        return b"".join(chunks), parts
 
     def _append_blocks_text(self) -> bytes | None:
         """追加的**块定义**（标注的匿名块），插到 BLOCKS 段末尾。"""
@@ -951,26 +979,102 @@ class Document:
 
         return isinstance(exc, (WriteError, FileNotFoundError, OSError))
 
-    def _rebind_source(self, target: Path) -> None:
+    def _rebind_source(self, target: Path, layout: dict | None = None,
+                       append_parts: list | None = None) -> None:
         """把增量保存的产物变成下一次保存的源（状态闭环）。
 
-        ═══ 为什么必须做 ═══
-        `_after_save` 早先只改 `self.path`，`fast.src` 仍指向**打开时**
-        的文件。于是「另存为 → 再编辑 → 再保存」时，第二次从旧文件读
-        字节，只叠加第二次的 patch —— 第一次的改动被静默回退。
-        原地保存也不行：旧文件的 mtime 已变，`check_fresh()` 失败后
-        退回完整路径，而完整路径从不把 `_pending_patch` 写进 ezdxf。
+        ═══ P-1：优先消费写器返回的布局 ═══
+        `save_dxf()` 写出时知道每个字节落在哪，`out_layout` 已经给出新文件
+        的 `eb0/eb1`、保留下来的源条目下标、追加区起点。用它重建
+        `DxfSource` 只需几毫秒；旧做法是把刚写出的文件重新分词 + 建句柄
+        映射（200k 约 1.3s），那 1.3s 纯属浪费。
 
-        重扫 `target`（词法阶段 200k 约 1s，远低于 P9 的 10s）拿到新
-        布局，再按句柄建立「源条目 → 内存行号」的映射：逻辑删除的行
-        仍留在列式数组里，追加的行不在文件里，行号不能靠位置对应。
+        `layout` 缺失（图层表整份变换、写器走了不可推导的路径）时才重扫。
+        重扫路径必须保留：它是「布局推导有 bug」时唯一能让下一次保存回到
+        正确状态的安全网。
+
+        ═══ 为什么必须重绑 ═══
+        `_after_save` 早先只改 `self.path`，`fast.src` 仍指向**打开时**的
+        文件。于是「另存为 → 再编辑 → 再保存」时，第二次从旧文件读字节，
+        只叠加第二次的 patch —— 第一次的改动被静默回退。
         """
-        from ..io.fast_dxf import parse_entities_section
-        from ..io.fast_write import build_source
-
         F = getattr(self, "fast", None)
         if F is None:
             return
+        old_src = getattr(F, "src", None)
+        if layout and old_src is not None:
+            try:
+                self._rebind_from_layout(target, old_src, layout, append_parts)
+                return
+            except Exception as exc:                # pragma: no cover
+                from .. import log
+
+                log.warn(f"增量布局不可用，保存后重扫源文件：{exc}")
+        self._rebind_source_scan(target)
+
+    def _rebind_from_layout(self, target: Path, old_src, layout: dict,
+                            append_parts: list | None) -> None:
+        """用写器返回的布局重建 `DxfSource`（不重扫文件）。"""
+        from ..io.fast_write import DxfSource
+
+        F = self.fast
+        keep = np.asarray(layout["keep"], dtype=np.int64)
+        eb0 = np.asarray(layout["eb0"], dtype=np.int64)
+        eb1 = np.asarray(layout["eb1"], dtype=np.int64)
+        # 源条目 j → 内存行号：保留的条目直接沿用旧映射；追加条目按写器
+        # 的输出顺序接在尾部。不需要句柄字典（那是旧实现最贵的部分）。
+        old_rows = (old_src.rows if old_src.rows is not None
+                    else np.arange(int(old_src.eb0.size), dtype=np.int64))
+        rows = np.asarray(old_rows, dtype=np.int64)[keep]
+        types = np.asarray(old_src.types)[keep]
+
+        if append_parts:
+            pos = layout.get("append_pos")
+            if pos is None:
+                raise ValueError("布局缺少追加区起点")
+            n_add = len(append_parts)
+            app_eb0 = np.empty(n_add, dtype=np.int64)
+            app_eb1 = np.empty(n_add, dtype=np.int64)
+            app_rows = np.empty(n_add, dtype=np.int64)
+            p = int(pos)
+            for i, (r, ln) in enumerate(append_parts):
+                ln = int(ln)
+                app_eb0[i] = p
+                p += ln
+                app_eb1[i] = p
+                app_rows[i] = int(r)
+            app_types = np.asarray(F.types[app_rows], dtype=types.dtype)
+            eb0 = np.concatenate([eb0, app_eb0])
+            eb1 = np.concatenate([eb1, app_eb1])
+            rows = np.concatenate([rows, app_rows])
+            types = np.concatenate([types, app_types])
+
+        # 便宜的一致性检查：偏移必须落在文件内、单调且长度对齐。任一不
+        # 成立就抛给调用方走重扫，绝不用错位偏移写出下一版文件。
+        st = target.stat()
+        if not (eb0.size == eb1.size == rows.size == types.size):
+            raise ValueError("布局数组长度不一致")
+        if eb0.size and (int(eb0[0]) < 0 or int(eb1[-1]) > st.st_size
+                         or bool((np.diff(eb0) < 0).any())):
+            raise ValueError("布局偏移越界或非单调")
+        sec_bytes = (int(layout["sec_bytes"][0]), int(layout["sec_bytes"][1]))
+        if not (0 <= sec_bytes[0] <= sec_bytes[1] <= st.st_size):
+            raise ValueError("ENTITIES 段区间越界")
+
+        F.src = DxfSource(
+            path=Path(target), size=st.st_size, mtime_ns=st.st_mtime_ns,
+            eb0=eb0, eb1=eb1, sec_bytes=sec_bytes, types=types, rows=rows)
+        self._bake_transforms()
+        # `_source_tags()` / 文字样式 / 块表都直接读 `F.raw`，必须换成新
+        # 文件的字节，否则下次克隆复合实体时读到的是旧位置的内容。
+        F.raw = np.fromfile(target, dtype=np.uint8)
+
+    def _rebind_source_scan(self, target: Path) -> None:
+        """兜底：重扫写出的文件，按句柄重建「源条目 → 内存行号」。"""
+        from ..io.fast_dxf import parse_entities_section
+        from ..io.fast_write import build_source
+
+        F = self.fast
         ts = parse_entities_section(target)
         src = build_source(ts, np.arange(ts.n_ent, dtype=np.int64))
         if src is None:
@@ -1017,27 +1121,36 @@ class Document:
                     rows[j] = h2row.get(h, -1)
         src.rows = rows
         F.src = src
-        # 保存成功后，当前累计变换已经写进文件 → 成为新的基准（baked）。
-        # 之后撤销把 xlat 写回 0，有效变换 = 0 - baked = -baked，
-        # 恰好抵消文件里的那一份，重开后回到原位。
-        if F.xlat_dx is not None and F.baked_dx is not None:
-            F.baked_dx[:] = F.xlat_dx
-            F.baked_dy[:] = F.xlat_dy
-            F.baked_a[:] = F.xform_a
-            F.baked_k[:] = F.xform_k
+        self._bake_transforms()
         # `_source_tags()` / 文字样式解析从 `F.raw` 取原文，必须同步换成
         # 新文件的字节，否则克隆复合实体时读的是旧文件。
         # `ts.raw` 就是 parse_entities_section 刚读的 target 全文字节，复用
         # 它可省一次读盘（30MB 约 20ms）。
         F.raw = ts.raw
 
-    def _after_save(self, target: Path, rebind_path: Path | None = None) -> None:
+    def _bake_transforms(self) -> None:
+        """保存成功后，当前累计变换已经写进文件 → 成为新的基准（baked）。
+
+        之后撤销把 xlat 写回 0，有效变换 = 0 - baked = -baked，恰好抵消
+        文件里的那一份，重开后回到原位。
+        """
+        F = self.fast
+        if F.xlat_dx is not None and F.baked_dx is not None:
+            F.baked_dx[:] = F.xlat_dx
+            F.baked_dy[:] = F.xlat_dy
+            F.baked_a[:] = F.xform_a
+            F.baked_k[:] = F.xform_k
+
+    def _after_save(self, target: Path, rebind_path: Path | None = None,
+                    layout: dict | None = None,
+                    append_parts: list | None = None) -> None:
         self.path = target
         self._saved_path = target if target.suffix.lower() == ".dwg" else None
         # 保存产物成为下一次增量保存的源。必须在清 dirty 之前做——
         # 映射用的是「保存后的文件」，与本次 dirty 无关。
         # DWG 的 target 是二进制，改用它转换前的中间 DXF。
-        self._rebind_source(rebind_path or target)
+        self._rebind_source(rebind_path or target, layout=layout,
+                            append_parts=append_parts)
         self.modified = False
         self.structural_change = False
         self.dirty_rows = set()

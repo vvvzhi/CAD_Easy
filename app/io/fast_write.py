@@ -121,14 +121,15 @@ def build_source(ts_all, keep_ids: np.ndarray) -> DxfSource | None:
     """从完整标签流 + 存活实体掩码构造 `DxfSource`。"""
     if ts_all.eb0 is None or ts_all.sec_bytes is None:
         return None
-    # keep_ids ?????????????????? ENTITIES ????
-    # ???????????????????P0-1 ????????
+    # keep_ids 是「保留哪些源条目」的下标（打开时剔除了 VERTEX/SEQEND
+    # 这类子记录）。子记录的字节不会被跳过：eb1 取「下一条存活实体的
+    # 起点」，于是 VERTEX/SEQEND/ATTRIB 自然并进父实体的区间。
     if keep_ids.size == 0:
         eb0 = np.zeros(0, dtype=np.int64)
         eb1 = np.zeros(0, dtype=np.int64)
     else:
         eb0 = ts_all.eb0[keep_ids].astype(np.int64, copy=True)
-        # ??????????????????? VERTEX/SEQEND/ATTRIB?
+        # 最后一条必须延伸到 ENTITIES 段尾，否则尾部的子记录会漏写。
         eb1 = np.r_[eb0[1:], ts_all.sec_bytes[1]].astype(np.int64)
     p = Path(ts_all.path) if getattr(ts_all, "path", None) else None
     if p is None:
@@ -142,6 +143,18 @@ def build_source(ts_all, keep_ids: np.ndarray) -> DxfSource | None:
     )
 
 
+def _fill_identity_layout(src: DxfSource, out_layout: dict) -> None:
+    """零修改写出：产物偏移与源完全相同。"""
+    n = int(src.eb0.size)
+    out_layout.update(
+        keep=np.arange(n, dtype=np.int64),
+        eb0=src.eb0.astype(np.int64, copy=True),
+        eb1=src.eb1.astype(np.int64, copy=True),
+        append_pos=None,
+        sec_bytes=(int(src.sec_bytes[0]), int(src.sec_bytes[1])),
+    )
+
+
 def save_dxf(src: DxfSource, dst: str | Path,
              dirty: np.ndarray | None = None,
              patch=None,
@@ -149,13 +162,21 @@ def save_dxf(src: DxfSource, dst: str | Path,
              append: bytes | None = None,
              append_blocks: bytes | None = None,
              append_records: bytes | None = None,
-             raw_transform=None) -> Path:
+             raw_transform=None,
+             out_layout: dict | None = None) -> Path:
     """把源 DXF 增量写到 `dst`（原子替换）。
 
     dirty/drop 长度须与 src.eb0 一致。patch(k, block) 对脏实体做组码级
     替换；append/append_blocks/append_records 分别插到 ENTITIES 段尾、
     BLOCKS 段尾、BLOCK_RECORD 表尾。raw_transform 对最终整份字节做变换
     （图层表这类不在 ENTITIES 段的改动）。
+
+    `out_layout` 非 None 时，写出过程中把产物的字节布局填进去（P-1）：
+    `keep`（保留下来的源条目下标）、`eb0/eb1`（这些条目在新文件里的
+    区间）、`append_pos`（追加字节的起点，没有追加为 None）、`sec_bytes`
+    （新 ENTITIES 段区间）。调用方据此重建 `DxfSource`，不必重扫文件。
+    `raw_transform` 会改变整份字节长度，布局无法从长度数组推导，此时
+    保持为空、由调用方走兜底重扫。
     """
     dst = Path(dst)
     n = src.eb0.size
@@ -164,8 +185,13 @@ def save_dxf(src: DxfSource, dst: str | Path,
     has_dirty = dirty is not None and bool(dirty.any())
     has_append = bool(append or append_blocks or append_records)
 
+    if out_layout is not None:
+        out_layout.clear()
+
     # 路径 1：零修改 → 文件拷贝
     if not has_dirty and not has_drop and not has_append and raw_transform is None:
+        if out_layout is not None:
+            _fill_identity_layout(src, out_layout)
         if dst.exists() and dst.samefile(src.path):
             return dst
         src.check_fresh()
@@ -191,6 +217,10 @@ def save_dxf(src: DxfSource, dst: str | Path,
         touch = drop if touch is None else (touch | drop)
 
     pieces: list[tuple[int, int, bytes | None]] = []
+    # 布局推导（P-1）：源条目 k 在新文件里的长度。未触及的条目长度不变。
+    keep = np.ones(n, dtype=bool)
+    orig_len = (src.eb1 - src.eb0).astype(np.int64)
+    new_len = orig_len.copy()
     pos = 0
     for k in (np.flatnonzero(touch).tolist() if touch is not None else ()):
         b0 = int(src.eb0[k])
@@ -198,11 +228,14 @@ def save_dxf(src: DxfSource, dst: str | Path,
         if b0 > pos:
             pieces.append((pos, b0, raw[pos:b0].tobytes()))
         if has_drop and drop[k]:
+            keep[k] = False
+            new_len[k] = 0
             pieces.append((b0, b1, None))
         else:
             block = raw[b0:b1].tobytes()
-            pieces.append((b0, b1,
-                           patch(k, block) if patch is not None else block))
+            out = patch(k, block) if patch is not None else block
+            new_len[k] = len(out)
+            pieces.append((b0, b1, out))
         pos = b1
     if pos < raw.size:
         pieces.append((pos, raw.size, raw[pos:].tobytes()))
@@ -228,6 +261,40 @@ def save_dxf(src: DxfSource, dst: str | Path,
             if src.ins_records is None:
                 raise WriteError("目标文件没有 BLOCK_RECORD 表，无法写入标注块记录")
             cuts[src.ins_records] = cuts.get(src.ins_records, b"") + append_records
+
+    if out_layout is not None and raw_transform is None:
+        # 新偏移 = 原偏移 + 之前所有改动/删除的长度差 + 之前所有插入的长度。
+        # 插入点只在实体区间之外（BLOCKS/TABLES/ENTITIES 段边界），因此
+        # 用「源条目起点 >= 插入点」一次向量化即可，不需要逐条判断。
+        sec0, sec1 = int(src.sec_bytes[0]), int(src.sec_bytes[1])
+        ent_shift = np.zeros(n, dtype=np.int64)
+        pre_sec0 = 0
+        pre_sec1 = 0
+        for p, payload in cuts.items():
+            ln = len(payload)
+            ent_shift += (src.eb0 >= p) * ln
+            if p <= sec0:
+                pre_sec0 += ln
+            if p < sec1:
+                pre_sec1 += ln
+
+        delta = (np.cumsum(new_len - orig_len) if n
+                 else np.zeros(0, dtype=np.int64))
+        total_delta = int(delta[-1]) if n else 0
+        shift = (np.r_[np.int64(0), delta[:-1]] if n
+                 else np.zeros(0, dtype=np.int64)) + ent_shift
+        kept = np.flatnonzero(keep)
+        out_eb0 = src.eb0[kept].astype(np.int64) + shift[kept]
+        out_eb1 = out_eb0 + new_len[kept]
+        sec_end = sec1 + total_delta + pre_sec1
+        out_layout.update(
+            keep=kept,
+            eb0=out_eb0,
+            eb1=out_eb1,
+            append_pos=sec_end if append else None,
+            sec_bytes=(sec0 + pre_sec0,
+                       sec_end + (len(append) if append else 0)),
+        )
 
     pending = sorted(cuts.items())
     segments: list[bytes] = []
@@ -304,23 +371,32 @@ def _dxf_version(F) -> str:
             "AC1024": "R2010", "AC1027": "R2013"}.get(val, "R2018")
 
 
-def append_entities_text(F, rows) -> bytes:
+def append_entities_text(F, rows, parts: list | None = None) -> bytes:
     """把 `FastEntities` 中指定的行序列化成 DXF 实体文本。
 
     追加实体（画线/画圆）只活在列式数组里，源文件里没有它们的字节。
     保存时必须把它们写成标签插进 ENTITIES 段，否则**画的东西全部丢失**。
     R2000+ 必须写 100 子类标记（AcDbEntity + 各自几何子类），否则
     ezdxf/ODA 拒绝读取（实测 LWPOLYLINE 报 missing AcDbPolyline）。
+
+    `parts` 非 None 时按行追加 `(内存行号, 该行字节长度)`，供保存后
+    推导新源布局（`append_entities_text` 的输出顺序就是文件里的顺序）。
     """
     out: list[bytes] = []
+    row_bytes = 0
 
     def tag(code: int, value) -> None:
         # 组码按 DXF 惯例右对齐到 3 位（"%3d"），与源文件一致。
-        out.append(b"%3d\r\n" % code)
-        out.append(_fmt_value(value))
+        nonlocal row_bytes
+        cline = b"%3d\r\n" % code
+        vline = _fmt_value(value)
+        out.append(cline)
+        out.append(vline)
+        row_bytes += len(cline) + len(vline)
 
     for r in rows:
         r = int(r)
+        before = row_bytes
         typ = bytes(F.types[r]).decode("ascii", "replace").strip("\0 ")
         handle = bytes(F.handles[r]).decode("ascii", "replace").strip("\0 ")
         layer = bytes(F.layers[r]).decode("utf-8", "replace").strip("\0 ")
@@ -422,6 +498,8 @@ def append_entities_text(F, rows) -> bytes:
                         tag(50, rot)
         else:
             tag(10, float(F.p0x[r])); tag(20, float(F.p0y[r])); tag(30, 0.0)
+        if parts is not None:
+            parts.append((r, row_bytes - before))
     return b"".join(out)
 
 
