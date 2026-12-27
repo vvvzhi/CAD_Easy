@@ -505,6 +505,8 @@ class Document:
 
         DWG 打开时 `self.dxf_source` 是转换出的临时 DXF；
         保存会先写临时 DXF，再由 ODA 转成 DWG，失败不覆盖原文件。
+        Phase 1 起 DWG 写出（两条路径）统一经 `app.gen.ConverterBackend`，
+        快速路径的 DXF 写出消费 `scene_snapshot()`，数值与重构前逐字节一致。
         """
         target = Path(path) if path is not None else (
             getattr(self, "_saved_path", None) or self.path)
@@ -515,9 +517,10 @@ class Document:
 
         # ---------- 快速路径 ----------
         if self._can_save_fast():
-            src_dxf = self.dxf_path
-            # 追加实体只算一次：字节给写器，长度表给保存后的布局推导。
-            append_text, append_parts = self._append_parts()
+            # 场景快照（Phase 1）：一次性收集增量写出计划，DXF 写出与状态闭环
+            # 消费同一份快照；数值与重构前逐字节一致（golden / P-1 护栏）。
+            scene = self.scene_snapshot()
+            append_parts = scene.append_parts or []
             layout: dict = {}
             if progress:
                 progress(0.15, f"写入 {target.name}")
@@ -527,8 +530,8 @@ class Document:
                 if is_dwg:
                     import tempfile
 
-                    from ..io.dwg import dxf_to_dwg
-                    from ..io.fast_write import save_dxf
+                    from ..gen.converter import ConverterBackend
+                    from ..gen.scene import Scene
 
                     # ODA 转换完就不再需要临时目录，但 `_rebind_source`
                     # 只能解析 DXF。把中间 DXF 留在 temp 目录里作为
@@ -536,19 +539,15 @@ class Document:
                     # 由 `close()` 统一清理，不能在 finally 里删掉。
                     tmp_dir = Path(tempfile.mkdtemp(prefix="cadeasy_save_"))
                     tmp_dxf = tmp_dir / (target.stem + ".dxf")
-                    save_dxf(self._fast_src(), tmp_dxf,
-                             dirty=self._dirty_mask(),
-                             patch=self._make_patch(),
-                             drop=self._drop_mask(),
-                             append=append_text,
-                             append_blocks=self._append_blocks_text(),
-                             append_records=self._append_records_text(),
-                             raw_transform=self._layer_transform(),
-                             out_layout=layout)
+                    scene.write_dxf(tmp_dxf, out_layout=layout)
                     _tick(cancel)
                     if progress:
                         progress(-1.0, f"转换为 DWG：{target.name}")
-                    dxf_to_dwg(tmp_dxf, target, cancel=cancel, version=dwg_version)
+                    # 唯一的 DWG 写出路径：DwgBackend（ConverterBackend）。
+                    # 进度已由上面两行报告，这里不再传 progress 以免提前到 100%。
+                    ConverterBackend().write(
+                        Scene.from_dxf(tmp_dxf), target, version=dwg_version,
+                        cancel=cancel)
                     if getattr(self, "dxf_source", None) is not None:
                         old = Path(self.dxf_source)
                         try:
@@ -559,17 +558,7 @@ class Document:
                     self.dxf_source = tmp_dxf
                     rebind_path = tmp_dxf
                 else:
-                    from ..io.fast_write import save_dxf
-
-                    save_dxf(self._fast_src(), target,
-                             dirty=self._dirty_mask(),
-                             patch=self._make_patch(),
-                             drop=self._drop_mask(),
-                             append=append_text,
-                             append_blocks=self._append_blocks_text(),
-                             append_records=self._append_records_text(),
-                             raw_transform=self._layer_transform(),
-                             out_layout=layout)
+                    scene.write_dxf(target, out_layout=layout)
                 self._after_save(target, rebind_path=rebind_path,
                                  layout=layout or None,
                                  append_parts=append_parts)
@@ -610,7 +599,8 @@ class Document:
         if is_dwg:
             import tempfile
 
-            from ..io.dwg import dxf_to_dwg
+            from ..gen.converter import ConverterBackend
+            from ..gen.scene import Scene
 
             tmp_dir = Path(tempfile.mkdtemp(prefix="cadeasy_save_"))
             try:
@@ -619,7 +609,9 @@ class Document:
                 _tick(cancel)
                 if progress:
                     progress(-1.0, f"转换为 DWG：{target.name}")
-                dxf_to_dwg(tmp_dxf, target, cancel=cancel, version=dwg_version)
+                ConverterBackend().write(
+                    Scene.from_dxf(tmp_dxf), target, version=dwg_version,
+                    cancel=cancel)
             finally:
                 import shutil
 
@@ -633,6 +625,19 @@ class Document:
         return target
 
     # ------------------------------------------------------------ 快速保存辅助
+
+    def scene_snapshot(self):
+        """生成内核的场景快照（`app.gen.Scene`）；不能增量写出时返回 None。
+
+        与 `_can_save_fast()` 同口径：有 `fast.src` 且脏行有 patch 时可用。
+        快照在当前调用期内有效，消费方（`write_dxf` / `ConverterBackend`）
+        同步读完即弃；并发编辑场景的快照属于 Phase 2 的 COW 范围。
+        """
+        from ..gen.scene import Scene
+
+        if not self._can_save_fast():
+            return None
+        return Scene.from_document(self)
 
     def _can_save_fast(self) -> bool:
         """快速保存的前提：有源字节布局，且改动能被增量表达。

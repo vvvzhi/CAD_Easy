@@ -2,6 +2,7 @@
 tests/_bench_big.dxf
 tests/_out_*.dxf
 tests/_out_*.dwg
+tests/_out_*.tmp
 *.pyc
 __pycache__/
 _reg*.txt

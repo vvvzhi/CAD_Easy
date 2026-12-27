@@ -11,6 +11,13 @@ ODA 转换器是 GUI 程序但支持命令行无人值守，参数是「文件�
     - 输入输出都是目录，因此每次都建临时目录、只放一个文件
     - 必须等待进程结束并检查输出文件是否真的产生（它会静默失败）
     - 转换耗时随文件大小线性增长（50MB ≈ 10–60s），**不可在主线程调用**
+
+批量（Phase 1）：
+    ODA 的进程启动成本是单次转换里的大头（冷启动约 3s，热启动 0.4–0.5s，
+    而一个文件本身的转换可能只要几十毫秒）。`convert_files()` 把一批文件
+    放进同一个临时目录、**一次 ODA 调用**全部转完，启动成本只付一次；
+    全部产物校验通过后才逐个原子替换目标，失败不覆盖任何已有文件。
+    `dxf_to_dwg` / `dwg_to_dxf` 是它的单文件薄封装。
 """
 
 from __future__ import annotations
@@ -19,7 +26,11 @@ import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterable, Sequence
+
+from .cancel import Cancelled, check_cancel
 
 try:
     from time import monotonic as time_monotonic
@@ -34,6 +45,35 @@ DWG_VERSIONS = (
     "ACAD2000", "ACAD2004", "ACAD2007", "ACAD2010",
     "ACAD2013", "ACAD2018",
 )
+
+
+@dataclass(slots=True)
+class ConvertStats:
+    """一次 `convert_files` 调用的分阶段耗时与字节数（诊断/基准用）。
+
+    批量转换时各阶段是整批的墙钟时间；`files` 是批内文件数。
+    `convert_ms` 是 ODA 子进程本身，`prepare_ms` 含暂存目录与复制，
+    `finalize_ms` 含产物校验与原子替换。
+    """
+
+    files: int = 0
+    input_bytes: int = 0
+    output_bytes: int = 0
+    prepare_ms: float = 0.0
+    convert_ms: float = 0.0
+    finalize_ms: float = 0.0
+    total_ms: float = 0.0
+
+    def as_dict(self) -> dict:
+        return {
+            "files": self.files,
+            "input_bytes": self.input_bytes,
+            "output_bytes": self.output_bytes,
+            "prepare_ms": round(self.prepare_ms, 2),
+            "convert_ms": round(self.convert_ms, 2),
+            "finalize_ms": round(self.finalize_ms, 2),
+            "total_ms": round(self.total_ms, 2),
+        }
 
 
 def normalize_version(version: str | None) -> str:
@@ -118,6 +158,15 @@ def available() -> bool:
     return find_converter() is not None
 
 
+def _require_converter() -> Path:
+    exe = find_converter()
+    if exe is None:
+        raise DwgError(
+            "未找到 ODA File Converter。请运行 tools/get_oda.py --install "
+            "安装 DWG 引擎，或改用 DXF 文件。")
+    return exe
+
+
 def _run(exe: Path, in_dir: Path, out_dir: Path, out_type: str,
          timeout: float, cancel=None, version: str | None = None) -> None:
     """跑一次 ODA 转换。
@@ -144,15 +193,16 @@ def _run(exe: Path, in_dir: Path, out_dir: Path, out_type: str,
             break
         except subprocess.TimeoutExpired:
             pass
-        if cancel is not None and getattr(cancel, "cancelled", False):
-            proc.kill()
+        if cancel is not None:
             try:
-                proc.wait(timeout=5.0)      # 回收，避免僵尸进程
-            except subprocess.TimeoutExpired:
-                pass
-            from .async_io import Cancelled
-
-            raise Cancelled()
+                _check_cancel(cancel)
+            except Cancelled:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5.0)  # 回收，避免僵尸进程
+                except subprocess.TimeoutExpired:
+                    pass
+                raise
         if time_monotonic() > deadline:
             proc.kill()
             try:
@@ -167,77 +217,145 @@ def _run(exe: Path, in_dir: Path, out_dir: Path, out_type: str,
         raise DwgError(f"转换失败（退出码 {code}）：{msg[:300]}")
 
 
+def _check_cancel(cancel) -> None:
+    check_cancel(cancel)
+
+
+def convert_files(srcs: Iterable[str | Path], dsts: Sequence[str | Path], *,
+                  output: str, version: str | None = None,
+                  timeout: float = 300.0, cancel=None,
+                  stats: ConvertStats | None = None) -> list[Path]:
+    """一次 ODA 调用转换一批同向文件（DXF→DWG 或 DWG→DXF），逐文件原子落盘。
+
+    参数：
+        srcs   源文件（DXF 或 DWG）；扩展名决定输入类型，`output` 决定输出。
+        dsts   与 `srcs` 等长的目标路径（目录不存在会自动创建）。
+        output `"DWG"` 或 `"DXF"`。
+        stats  可选；写入本批的字节数与分阶段耗时（失败时也填已发生部分）。
+
+    语义：
+        - 一批文件共用一次 ODA 调用（只付一次进程启动成本）。
+        - 暂存文件名统一为 `c00000.<ext>`，避免不同目录同名冲突，也避开
+          非 ASCII 文件名在转换器里的潜在问题。
+        - **全部**产物存在且非空后才开始替换目标；任何一步失败都不会
+          覆盖已有目标文件。替换本身是逐文件 tmp + `os.replace`。
+        - 取消/超时：由 `_run` 杀掉子进程并抛出 `Cancelled` / `DwgError`。
+    """
+    out_type = (output or "").strip().upper()
+    if out_type not in ("DWG", "DXF"):
+        raise ValueError(f"不支持的输出类型：{output!r}（只能是 DWG / DXF）")
+    src_list = [Path(s).resolve() for s in srcs]
+    dst_list = [Path(d) for d in dsts]
+    if len(src_list) != len(dst_list):
+        raise ValueError("srcs 与 dsts 数量不一致")
+    if not src_list:
+        return []
+    for s in src_list:
+        if not s.is_file():
+            raise DwgError(f"文件不存在：{s}")
+    seen_dst = {os.path.normcase(str(d.resolve())) for d in dst_list}
+    if len(seen_dst) != len(dst_list):
+        raise ValueError("一批转换的目标路径不能重复")
+
+    exe = _require_converter()
+    st = stats if stats is not None else ConvertStats()
+    st.files = len(src_list)
+    t0 = time_monotonic()
+
+    work = Path(tempfile.mkdtemp(prefix="cadeasy_conv_"))
+    in_dir = work / "in"
+    out_dir = work / "out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    try:
+        # ---- 暂存 ----
+        for i, s in enumerate(src_list):
+            _check_cancel(cancel)
+            shutil.copy2(s, in_dir / f"c{i:05d}{s.suffix.lower()}")
+        st.input_bytes = sum(int(s.stat().st_size) for s in src_list)
+        _check_cancel(cancel)
+        st.prepare_ms = (time_monotonic() - t0) * 1000.0
+
+        # ---- 转换（一次调用整批） ----
+        t1 = time_monotonic()
+        _run(exe, in_dir, out_dir, out_type, timeout, cancel=cancel,
+             version=version)
+        st.convert_ms = (time_monotonic() - t1) * 1000.0
+        _check_cancel(cancel)
+
+        # ---- 校验全部产物（全部通过才开始替换目标） ----
+        t2 = time_monotonic()
+        ext = out_type.lower()
+        produced: list[Path] = []
+        for i, s in enumerate(src_list):
+            p = out_dir / f"c{i:05d}.{ext}"
+            if not p.is_file():
+                if out_type == "DXF":
+                    raise DwgError(
+                        f"转换器没有产出 DXF（{s.name} 可能损坏或版本过旧）")
+                raise DwgError(f"转换器没有产出 DWG（{s.name}）")
+            if p.stat().st_size == 0:
+                if out_type == "DWG":
+                    raise DwgError(f"产出的 DWG 为空（{s.name}）")
+                raise DwgError(f"转换器产出的 DXF 为空（{s.name}）")
+            produced.append(p)
+        st.output_bytes = sum(int(p.stat().st_size) for p in produced)
+
+        # ---- 逐文件原子替换 ----
+        for p, d in zip(produced, dst_list):
+            _check_cancel(cancel)
+            d.parent.mkdir(parents=True, exist_ok=True)
+            tmp = d.with_name(d.name + ".tmp")
+            shutil.move(str(p), tmp)
+            tmp.replace(d)                    # 同卷 rename；失败不毁原文件
+        st.finalize_ms = (time_monotonic() - t2) * 1000.0
+        return dst_list
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        st.total_ms = (time_monotonic() - t0) * 1000.0
+
+
 def dwg_to_dxf(src: str | Path, dst: str | Path | None = None,
-               timeout: float = 300.0, cancel=None) -> Path:
+               timeout: float = 300.0, cancel=None,
+               stats: ConvertStats | None = None) -> Path:
     """把 DWG 转成 DXF（UTF-8）。
 
     `dst` 为空时写进系统临时目录（不污染源文件所在目录）；
     调用方负责在文档关闭时删除（见 `Document.close`）。
     """
-    src = Path(src).resolve()
-    if not src.is_file():
-        raise DwgError(f"文件不存在：{src}")
-    exe = find_converter()
-    if exe is None:
-        raise DwgError(
-            "未找到 ODA File Converter。请运行 tools/get_oda.py --install "
-            "安装 DWG 引擎，或改用 DXF 文件。")
-
-    out_dir = Path(tempfile.mkdtemp(prefix="cadeasy_dwg_"))
-    in_dir = out_dir / "in"
-    in_dir.mkdir()
-    work = out_dir / "out"
-    work.mkdir()
-    try:
-        # 转换器按扩展名过滤，必须保持原文件名
-        shutil.copy2(src, in_dir / src.name)
-        _run(exe, in_dir, work, "DXF", timeout, cancel=cancel)
-        produced = list(work.glob("*.dxf")) + list(work.glob("*.DXF"))
-        if not produced:
-            raise DwgError("转换器没有产出 DXF（文件可能损坏或版本过旧）")
-        if dst is None:
-            fd, tmp_name = tempfile.mkstemp(
-                suffix=".dxf", prefix="cadeasy_conv_")
-            os.close(fd)
-            os.unlink(tmp_name)               # 让 shutil.move 直接落到该名字
-            dst = Path(tmp_name)
-        dst = Path(dst)
-        shutil.move(str(produced[0]), dst)
-        return dst
-    finally:
-        shutil.rmtree(out_dir, ignore_errors=True)
+    if dst is None:
+        fd, tmp_name = tempfile.mkstemp(
+            suffix=".dxf", prefix="cadeasy_conv_")
+        os.close(fd)
+        os.unlink(tmp_name)                   # 让替换直接落到该名字
+        dst = Path(tmp_name)
+    out = Path(dst)
+    convert_files([src], [out], output="DXF", timeout=timeout, cancel=cancel,
+                  stats=stats)
+    return out
 
 
 def dxf_to_dwg(src: str | Path, dst: str | Path, timeout: float = 300.0,
-               cancel=None, version: str | None = None) -> Path:
-    """把 DXF 转成 DWG（原子写入：先转临时目录，成功后替换）。"""
-    src = Path(src).resolve()
-    if not src.is_file():
-        raise DwgError(f"文件不存在：{src}")
-    exe = find_converter()
-    if exe is None:
-        raise DwgError(
-            "未找到 ODA File Converter。请运行 tools/get_oda.py --install "
-            "安装 DWG 引擎，或另存为 DXF。")
+               cancel=None, version: str | None = None,
+               stats: ConvertStats | None = None) -> Path:
+    """把 DXF 转成 DWG（原子写入：先转临时目录，成功后逐个替换）。"""
+    out = Path(dst)
+    convert_files([src], [out], output="DWG", timeout=timeout, cancel=cancel,
+                  version=version, stats=stats)
+    return out
 
-    dst = Path(dst)
-    out_dir = Path(tempfile.mkdtemp(prefix="cadeasy_dxf_"))
-    in_dir = out_dir / "in"
-    in_dir.mkdir()
-    work = out_dir / "out"
-    work.mkdir()
-    try:
-        shutil.copy2(src, in_dir / src.name)
-        _run(exe, in_dir, work, "DWG", timeout, cancel=cancel, version=version)
-        produced = list(work.glob("*.dwg")) + list(work.glob("*.DWG"))
-        if not produced:
-            raise DwgError("转换器没有产出 DWG")
-        if produced[0].stat().st_size == 0:
-            raise DwgError("产出的 DWG 为空")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_suffix(dst.suffix + ".tmp")
-        shutil.move(str(produced[0]), tmp)
-        tmp.replace(dst)                      # 原子替换，失败不毁原文件
-        return dst
-    finally:
-        shutil.rmtree(out_dir, ignore_errors=True)
+
+def dxf_many_to_dwg(srcs: Sequence[str | Path], dsts: Sequence[str | Path],
+                    *, version: str | None = None, timeout: float = 300.0,
+                    cancel=None, stats: ConvertStats | None = None) -> list[Path]:
+    """批量 DXF→DWG：一次 ODA 调用转换整批文件（见 `convert_files`）。"""
+    return convert_files(srcs, dsts, output="DWG", version=version,
+                         timeout=timeout, cancel=cancel, stats=stats)
+
+
+def dwg_many_to_dxf(srcs: Sequence[str | Path], dsts: Sequence[str | Path],
+                    *, timeout: float = 300.0, cancel=None,
+                    stats: ConvertStats | None = None) -> list[Path]:
+    """批量 DWG→DXF：一次 ODA 调用转换整批文件（见 `convert_files`）。"""
+    return convert_files(srcs, dsts, output="DXF", timeout=timeout,
+                         cancel=cancel, stats=stats)

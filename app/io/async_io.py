@@ -41,34 +41,9 @@ from typing import Callable
 
 from PySide6.QtCore import QThread, Signal
 
-
-class Cancelled(Exception):
-    """工作线程被用户取消。"""
-
-
-class CancelToken:
-    """协作式取消令牌（线程安全）。"""
-
-    __slots__ = ("_ev",)
-
-    def __init__(self) -> None:
-        self._ev = threading.Event()
-
-    def cancel(self) -> None:
-        self._ev.set()
-
-    @property
-    def cancelled(self) -> bool:
-        return self._ev.is_set()
-
-    def check(self) -> None:
-        if self._ev.is_set():
-            raise Cancelled()
-
-    def sleep(self, seconds: float) -> None:
-        """可被取消打断的等待（用于子进程轮询）。"""
-        if self._ev.wait(seconds):
-            raise Cancelled()
+# 取消原语是纯 Python（无 Qt），放在 `cancel.py` 让无头生成链路也能复用；
+# 这里重新导出，旧导入路径 `from app.io.async_io import CancelToken` 不变。
+from .cancel import CancelToken, Cancelled  # noqa: F401
 
 
 class IoThread(QThread):
