@@ -18,11 +18,20 @@ ODA 转换器是 GUI 程序但支持命令行无人值守，参数是「文件�
     放进同一个临时目录、**一次 ODA 调用**全部转完，启动成本只付一次；
     全部产物校验通过后才逐个原子替换目标，失败不覆盖任何已有文件。
     `dxf_to_dwg` / `dwg_to_dxf` 是它的单文件薄封装。
+
+版本矩阵（Phase 2）：
+    R12–R2018（ACAD12–ACAD2018）逐版本验证；ACAD9/ACAD10 在 ODA 27.10 上
+    对现代 DXF 不产出、对 R12 输入挂起，已从 `DWG_VERSIONS` 移除（旧配置
+    回退默认版本）。R12–R2004 没有 Unicode 字符串，含 CJK 时自动把暂存
+    副本（绝不改源文件）的 `$DWGCODEPAGE` 设为 ANSI_936，中文无损。
+    ODA 的 audit 参数默认 0（关）：200k 约省 25% 墙钟且产出语义一致；
+    需要 ODA 侧校验时传 `audit=True`（CLI `--audit`）。
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -39,12 +48,21 @@ except ImportError:                                  # pragma: no cover
 
 #: 目标 DWG 版本（R2018 = ACAD2018）
 DWG_VERSION = "ACAD2018"
-#: 支持的 DWG 版本名（ODA 的写法，按从旧到新排序）
+#: 支持的 DWG 版本名（ODA 的写法，按从旧到新排序）：R12–R2018。
+#:
+#: 不再列出 ACAD9/ACAD10：ODA File Converter 27.10 在本机对现代 DXF 输入
+#: 直接无产出，对 R12 输入则挂起（见 docs/GEN_ARCH_2026-12.md 的版本矩阵）。
+#: 项目承诺的版本范围本来就是 R12–R2018；旧配置里的 ACAD9/ACAD10 经
+#: `normalize_version` 回退到默认版本。
 DWG_VERSIONS = (
-    "ACAD9", "ACAD10", "ACAD12", "ACAD13", "ACAD14",
+    "ACAD12", "ACAD13", "ACAD14",
     "ACAD2000", "ACAD2004", "ACAD2007", "ACAD2010",
     "ACAD2013", "ACAD2018",
 )
+#: 没有 Unicode 字符串的候选版本（pre-2007，AC1021 之前）：文字/图层名
+#: 按 `$DWGCODEPAGE` 声明的代码页落盘，见 `_legacy_codepage_bytes`。
+LEGACY_CODEPAGE_VERSIONS = frozenset(
+    ("ACAD12", "ACAD13", "ACAD14", "ACAD2000", "ACAD2004"))
 
 
 @dataclass(slots=True)
@@ -81,6 +99,7 @@ def normalize_version(version: str | None) -> str:
     v = (version or DWG_VERSION).strip().upper()
     aliases = {
         "R12": "ACAD12",
+        "R13": "ACAD13",
         "R14": "ACAD14",
         "R2000": "ACAD2000",
         "R2004": "ACAD2004",
@@ -168,15 +187,22 @@ def _require_converter() -> Path:
 
 
 def _run(exe: Path, in_dir: Path, out_dir: Path, out_type: str,
-         timeout: float, cancel=None, version: str | None = None) -> None:
+         timeout: float, cancel=None, version: str | None = None,
+         audit: bool = False) -> None:
     """跑一次 ODA 转换。
 
-    取消用轮询实现（不能 `subprocess.run`）：ODA 转换 200k 要 6s，
+    取消用轮询实现（不能 `subprocess.run`）：ODA 转换 200k 要数秒，
     期间必须能响应用户的中断。50ms 一轮，被取消时**杀掉子进程**再抛
     `Cancelled`——否则子进程会继续占用 CPU 直到自然结束。
+
+    `audit`：ODA 的最后一个命令行参数（audit 每个产物）。对 200k 图纸
+    开着它会让转换慢 ~25%（3.6s → 4.8s），实测产出与关闭时语义完全一致
+    （200,100 实体读回逐列 0 误差、字节大小相同），所以默认关闭；需要
+    ODA 侧校验时显式打开（CLI `--audit` / `ConverterBackend(audit=True)`）。
     """
     ver = normalize_version(version)
-    args = [str(exe), str(in_dir), str(out_dir), ver, out_type, "0", "1"]
+    args = [str(exe), str(in_dir), str(out_dir), ver, out_type, "0",
+            "1" if audit else "0"]
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         proc = subprocess.Popen(
@@ -221,10 +247,43 @@ def _check_cancel(cancel) -> None:
     check_cancel(cancel)
 
 
+#: UTF-8 里的 CJK 字符（U+3000–U+9FFF 含中文标点/假名/汉字）与全角形式
+#: （U+FF00–U+FFEF 含全角标点）。é/ü 等拉丁字符是 2 字节（c3 xx），不匹配。
+_CJK_UTF8 = re.compile(rb"(?:[\xe3-\xe9]|\xef)[\x80-\xbf]{2}")
+_CODEPAGE_TAG = re.compile(rb"(\$DWGCODEPAGE\r?\n\s*3\r?\n)([^\r\n]*)")
+
+
+def _legacy_codepage_bytes(src: Path, out_type: str, ver: str) -> bytes | None:
+    """给 pre-2007 DWG 的暂存 DXF 准备带 `$DWGCODEPAGE=ANSI_936` 的字节。
+
+    ═══ 为什么必须改这一个头变量 ═══
+    R12–R2004 的 DWG 还没有 Unicode 字符串，文字/图层名按图纸声明的代码页
+    （`$DWGCODEPAGE`）落盘。R2007+ 的 DXF 一律是 UTF-8，而模板里的
+    `$DWGCODEPAGE` 是 ANSI_1252：ODA 把中文按 GBK 写进 DWG，读回时又按
+    cp1252 解码 —— 实测 R12 的 TEXT 变成 "ÖÐÎÄ²âÊÔ"、R13–R2004 的图层名
+    变成 "ÂÖÀª"。把**暂存副本**（绝不改源文件）的 `$DWGCODEPAGE` 改成
+    ANSI_936 后，R12–R2018 全版本的中文 TEXT / MTEXT / 图层名都能无损往返。
+
+    只在检测到 CJK 文本（UTF-8 三字节序列）时才改；纯西文图纸保留原代码页
+    （é/ü 等仍按 cp1252）。返回改写后的完整字节；None 表示照原样暂存。
+    """
+    if (out_type != "DWG" or ver not in LEGACY_CODEPAGE_VERSIONS
+            or src.suffix.lower() != ".dxf"):
+        return None
+    data = src.read_bytes()
+    m = _CODEPAGE_TAG.search(data)
+    if m is None or m.group(2).strip().upper() == b"ANSI_936":
+        return None
+    if not _CJK_UTF8.search(data):
+        return None
+    return data[:m.start(2)] + b"ANSI_936" + data[m.end(2):]
+
+
 def convert_files(srcs: Iterable[str | Path], dsts: Sequence[str | Path], *,
                   output: str, version: str | None = None,
                   timeout: float = 300.0, cancel=None,
-                  stats: ConvertStats | None = None) -> list[Path]:
+                  stats: ConvertStats | None = None,
+                  audit: bool = False) -> list[Path]:
     """一次 ODA 调用转换一批同向文件（DXF→DWG 或 DWG→DXF），逐文件原子落盘。
 
     参数：
@@ -232,6 +291,7 @@ def convert_files(srcs: Iterable[str | Path], dsts: Sequence[str | Path], *,
         dsts   与 `srcs` 等长的目标路径（目录不存在会自动创建）。
         output `"DWG"` 或 `"DXF"`。
         stats  可选；写入本批的字节数与分阶段耗时（失败时也填已发生部分）。
+        audit  是否让 ODA 对每个产物做 audit（默认关闭，见 `_run`）。
 
     语义：
         - 一批文件共用一次 ODA 调用（只付一次进程启动成本）。
@@ -267,11 +327,17 @@ def convert_files(srcs: Iterable[str | Path], dsts: Sequence[str | Path], *,
     out_dir = work / "out"
     in_dir.mkdir()
     out_dir.mkdir()
+    ver = normalize_version(version)
     try:
         # ---- 暂存 ----
         for i, s in enumerate(src_list):
             _check_cancel(cancel)
-            shutil.copy2(s, in_dir / f"c{i:05d}{s.suffix.lower()}")
+            stage = in_dir / f"c{i:05d}{s.suffix.lower()}"
+            patched = _legacy_codepage_bytes(s, out_type, ver)
+            if patched is not None:
+                stage.write_bytes(patched)
+            else:
+                shutil.copy2(s, stage)
         st.input_bytes = sum(int(s.stat().st_size) for s in src_list)
         _check_cancel(cancel)
         st.prepare_ms = (time_monotonic() - t0) * 1000.0
@@ -279,7 +345,7 @@ def convert_files(srcs: Iterable[str | Path], dsts: Sequence[str | Path], *,
         # ---- 转换（一次调用整批） ----
         t1 = time_monotonic()
         _run(exe, in_dir, out_dir, out_type, timeout, cancel=cancel,
-             version=version)
+             version=ver, audit=audit)
         st.convert_ms = (time_monotonic() - t1) * 1000.0
         _check_cancel(cancel)
 
@@ -317,7 +383,7 @@ def convert_files(srcs: Iterable[str | Path], dsts: Sequence[str | Path], *,
 
 def dwg_to_dxf(src: str | Path, dst: str | Path | None = None,
                timeout: float = 300.0, cancel=None,
-               stats: ConvertStats | None = None) -> Path:
+               stats: ConvertStats | None = None, audit: bool = False) -> Path:
     """把 DWG 转成 DXF（UTF-8）。
 
     `dst` 为空时写进系统临时目录（不污染源文件所在目录）；
@@ -331,31 +397,35 @@ def dwg_to_dxf(src: str | Path, dst: str | Path | None = None,
         dst = Path(tmp_name)
     out = Path(dst)
     convert_files([src], [out], output="DXF", timeout=timeout, cancel=cancel,
-                  stats=stats)
+                  stats=stats, audit=audit)
     return out
 
 
 def dxf_to_dwg(src: str | Path, dst: str | Path, timeout: float = 300.0,
                cancel=None, version: str | None = None,
-               stats: ConvertStats | None = None) -> Path:
+               stats: ConvertStats | None = None,
+               audit: bool = False) -> Path:
     """把 DXF 转成 DWG（原子写入：先转临时目录，成功后逐个替换）。"""
     out = Path(dst)
     convert_files([src], [out], output="DWG", timeout=timeout, cancel=cancel,
-                  version=version, stats=stats)
+                  version=version, stats=stats, audit=audit)
     return out
 
 
 def dxf_many_to_dwg(srcs: Sequence[str | Path], dsts: Sequence[str | Path],
                     *, version: str | None = None, timeout: float = 300.0,
-                    cancel=None, stats: ConvertStats | None = None) -> list[Path]:
+                    cancel=None, stats: ConvertStats | None = None,
+                    audit: bool = False) -> list[Path]:
     """批量 DXF→DWG：一次 ODA 调用转换整批文件（见 `convert_files`）。"""
     return convert_files(srcs, dsts, output="DWG", version=version,
-                         timeout=timeout, cancel=cancel, stats=stats)
+                         timeout=timeout, cancel=cancel, stats=stats,
+                         audit=audit)
 
 
 def dwg_many_to_dxf(srcs: Sequence[str | Path], dsts: Sequence[str | Path],
                     *, timeout: float = 300.0, cancel=None,
-                    stats: ConvertStats | None = None) -> list[Path]:
+                    stats: ConvertStats | None = None,
+                    audit: bool = False) -> list[Path]:
     """批量 DWG→DXF：一次 ODA 调用转换整批文件（见 `convert_files`）。"""
     return convert_files(srcs, dsts, output="DXF", timeout=timeout,
-                         cancel=cancel, stats=stats)
+                         cancel=cancel, stats=stats, audit=audit)

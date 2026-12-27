@@ -5,9 +5,9 @@
 ## 状态
 
 **M0 / G1–G4 / M3 / M3e / M3f（插入块）/ M4 性能硬化 / 图层与侧边面板 / M5 打包发布全部验收通过。 M6（镜像 / 偏移 / 修剪 / 阵列）、M7（统一命令调度器 / 文本命令输入）、属性面板可编辑、TEXTSTYLE 字体解析也已验收通过。
-性能指标 11 项全部达标，46 个测试文件全绿（全量回归通过）；冻结版 exe 启动冒烟通过。Phase 0（保存链路数据丢失）、P1-0（新建图纸可编辑）与 P1（DWG 目标版本可选 / 逻辑删除单一真相源）已验收：另存/连续保存/保存后撤销（含文字/颜色/线宽语义属性）/复合实体复制均闭环，新建图纸从第一笔起走命令层编辑且保持空图（演示实体已移除）；保存后不再重扫自己写出的文件（写出时推导布局，200k 零修改保存 85ms、DWG 保存 4.7–6.6s），另存 DWG 可选 ACAD9–ACAD2018 版本。关闭窗口会拦截未保存改动并清理文档临时文件。图层语义已补齐：隐藏/冻结图层
+性能指标 11 项全部达标，48 个测试文件全绿（全量回归通过）；冻结版 exe 启动冒烟通过。Phase 0（保存链路数据丢失）、P1-0（新建图纸可编辑）与 P1（DWG 目标版本可选 / 逻辑删除单一真相源）已验收：另存/连续保存/保存后撤销（含文字/颜色/线宽语义属性）/复合实体复制均闭环，新建图纸从第一笔起走命令层编辑且保持空图（演示实体已移除）；保存后不再重扫自己写出的文件（写出时推导布局，200k 零修改保存 85ms、DWG 保存 4.7–6.6s），另存 DWG 可选 R12–R2018（ACAD12–ACAD2018）版本（ACAD9/ACAD10 在 ODA 27.10 上会静默失败或挂起，已移除并回退默认版本）。关闭窗口会拦截未保存改动并清理文档临时文件。图层语义已补齐：隐藏/冻结图层
 不参与点选与框选，锁定图层真的拦得住编辑且不能设为当前图层。文字按 STYLE 表字体渲染，SHX 大字体退回最接近的系统字体。命令行与菜单/按钮共用同一套工具，含 INSERT/BLOCKS 与 HATCH（实心 + ANSI/ISO 图案填充）。
-DWG 生成内核（Phase 0 基准 + Phase 1）已落地：Scene IR + `DwgBackend` 协议 + `ConverterBackend`（ODA 批量目录一次调用、原子落盘、批内失败隔离）+ 无头批量 CLI `python -m app.gen`；100 个千实体 DXF 批量生成由 47.8s 降到 6.3–8.1s，详见 [docs/GEN_ARCH_2026-12.md](docs/GEN_ARCH_2026-12.md)。**
+DWG 生成内核（Phase 0 基准 + Phase 1 + Phase 2 免费路径部分）已落地：Scene IR + `DwgBackend` 协议 + `ConverterBackend`（ODA 批量目录一次调用、原子落盘、批内失败隔离）+ 无头批量 CLI `python -m app.gen`；100 个千实体 DXF 批量生成由 47.8s 降到 6.3–8.1s。Phase 2 新增 COW 冻结快照（`doc.scene_snapshot(freeze=True)`）、内容寻址结果缓存（CLI `--cache`，命中 0 次 ODA）、R12–R2018 版本矩阵与旧版中文代码页无损（R12 MTEXT 降级为 INSERT+TEXT）、ODA audit 默认关闭（200k 实测约省 24%）。详见 [docs/GEN_ARCH_2026-12.md](docs/GEN_ARCH_2026-12.md)。**
 
 | 指标 | 目标 | 实测 |
 |---|---|---|
@@ -20,7 +20,7 @@ DWG 生成内核（Phase 0 基准 + Phase 1）已落地：Scene IR + `DwgBackend
 | P5 捕捉查询 @200k | ≤ 5ms | **1.35ms**（最大，全模式 1.6ms） |
 | P8 常驻内存 @200k | ≤ 1.2GB | **352–393 MB**（500k：787 MB） |
 | P10 冷启动到可交互 | ≤ 1.5s | **1.22–1.27s**（热启动全进程；首次运行 8.5s） |
-| P9 保存 200k 为 DWG | ≤ 10s | **4.8–6.6s** |
+| P9 保存 200k 为 DWG | ≤ 10s | **3.55–6.6s**（Phase 2 audit 默认关闭后本次 3.55s；此前 4.7–6.6s） |
 | P9' 保存 200k 为 DXF | ≤ 2s | **85ms**（`save()` 端到端；`save_dxf()` 写字节 38ms） |
 
 口径说明：
@@ -114,17 +114,23 @@ python tools/get_oda.py --install   # 安装 DWG 引擎（可选，仅 DWG 需�
 python main.py                      # 或 python main.py 图纸.dwg
 ```
 
-### 无头批量生成 DWG（Phase 1）
+### 无头批量生成 DWG（Phase 1 + Phase 2 缓存/版本）
 
 ```powershell
 python -m app.gen drawings\ -o dwg_out\                          # 目录下全部 DXF → DWG（R2018）
 python -m app.gen drawings\ -r -o dwg_out\ --workers 2 --batch-size 64 --json report.json
 python -m app.gen a.dxf b.dxf -o out\ --version R2013 --skip-existing
+python -m app.gen drawings\ -o dwg_out\ --cache --cache-dir D:\cache\dwg --cache-max-entries 500
+python -m app.gen drawings\ -o dwg_out\ --audit                  # ODA 侧 audit（默认关，200k 约慢 24%）
 python tools\bench_dwg.py                                        # Phase 0：规模/批量基准矩阵
 ```
 
 批量生成走 `app/gen/`：一批文件只起一次 ODA File Converter；全部产物校验通过后才逐个原子替换目标，
-坏文件不会覆盖已有目标，也不会拖垮同批其他文件。设计与实测见 [docs/GEN_ARCH_2026-12.md](docs/GEN_ARCH_2026-12.md)。
+坏文件不会覆盖已有目标，也不会拖垮同批其他文件。`--cache`（默认关闭；`--cache-dir` 隐含启用）按内容
+寻址缓存 DWG：键 = 后端 + 规范化目标版本 + 源文件字节哈希（脏快照再叠加冻结计划摘要），命中时直接
+原子拷贝、0 次 ODA，缓存损坏自动回退重建。目标版本支持 R12–R2018，pre-2007 目标含中文时只改暂存
+副本的 `$DWGCODEPAGE=ANSI_936`（源文件不动），R12 的 MTEXT 由 ODA 降级为匿名块 INSERT + TEXT。
+设计与实测见 [docs/GEN_ARCH_2026-12.md](docs/GEN_ARCH_2026-12.md)。
 
 ## 测试
 
@@ -135,6 +141,8 @@ python tests\test_fast_dxf.py        # 快速解析器 vs ezdxf（8 项）
 python tests\test_fast_render.py     # 快速路径 vs ezdxf 逐像素（四视图）
 python tests\test_dwg_roundtrip.py   # DWG 往返（含中文 + 目标版本）
 python tests\test_gen_backend.py     # 生成内核 Phase 1：Scene / 后端 / 批量 / CLI（63 项，需 ODA）
+python tests\test_gen_cow_cache.py   # Phase 2：COW 冻结快照 / freeze() / 结果缓存 / CLI --cache（60 项，F 段需 ODA）
+python tests\test_gen_versions.py    # Phase 2：R12–R2018 版本矩阵 / 中文无损 / 旧版降级 / audit（93 项，需 ODA）
 python tests\bench_m0.py             # P1/P2/P4 性能基准
 python tests\test_coverage_audit.py  # 实体覆盖率（G1 验收）
 python tests\test_save_fast.py       # 保存正确性与 P9 性能（G2 验收）
@@ -171,7 +179,7 @@ python tests\test_packaging.py      # M5 打包资源静态验收（25 项）
 python tests\test_packaged_exe.py   # M5 冻结版 exe 冒烟（需先 build）
 ```
 
-或一次跑完全部 46 个：`python _regress.py`（约 10 分钟；可按名字过滤，
+或一次跑完全部 48 个：`python _regress.py`（约 10 分钟；可按名字过滤，
 例如 `python _regress.py insert snap`）。无 pytest，直接 `python tests\xxx.py`，
 以 `exit=0` 为准。
 
@@ -185,7 +193,7 @@ python tests\test_packaged_exe.py   # M5 冻结版 exe 冒烟（需先 build）
 ```text
 CAD_Easy/
 ├── docs/ARCHITECTURE.md   架构方案（性能指标、分层、里程碑、审计结论）
-├── docs/GEN_ARCH_2026-12.md  DWG 生成内核：Phase 0 基准 + Phase 1 落地记录
+├── docs/GEN_ARCH_2026-12.md  DWG 生成内核：Phase 0 基准 + Phase 1/2 落地记录
 ├── tools/get_oda.py       DWG 引擎下载/安装工具
 ├── tools/bench_dwg.py     DWG 生成基准（单文件规模曲线 + 批量摊薄曲线）
 ├── app/
@@ -194,7 +202,7 @@ CAD_Easy/
 │   ├── interact/          交互层（捕捉引擎：读光标语义，不改文档）
 │   ├── render/            渲染层（瓦片分片 + 光栅缓存 + LOD + 文字通道）
 │   ├── io/                DXF 快速读写、DWG 转换、异步 IO、导出、图层补丁
-│   ├── gen/               无头 DWG 生成内核（Scene / 后端 / 编排 / CLI）
+│   ├── gen/               无头 DWG 生成内核（Scene / 后端 / 缓存 / 编排 / CLI）
 │   ├── ui/                PySide6 界面（画布、主窗口、panels 侧边面板）
 │   └── log.py             环形日志 + 崩溃转储
 └── tests/                 验收测试与基准

@@ -11,18 +11,32 @@
       计划（dirty / drop / patch / append / raw_transform），`write_dxf()`
       调用 `fast_write.save_dxf` 写出——不触发 `ensure_ezdxf()`，200k 约 40ms。
 
-快照语义（重要）：
-    `from_document` 不复制列式数组，而是引用 Document 的 `fast` / `src`；
-    `patch` 回调在写出时读取列式数组的当前值。因此快照只在「生成调用期间
-    没有并发编辑」的前提下有效——`write_dxf()` 是同步的，
-    `ConverterBackend` 在写暂存 DXF 的阶段就一次性消费完快照，不保留引用。
-    真正的并发编辑快照（COW）属于 Phase 2 / ODA SDK 后端的范围。
+快照语义（Phase 2：COW 冻结）：
+    `from_document` 在**构造时**就把所有会变的东西冻结下来：
+        - 脏实体的组码值与有效变换量（由 `Document._make_patch()` 在构造
+          时逐条求值并冻结，之后写出不再读 `_pending_patch` / `F.xlat_*` /
+          `F.baked_*`）；
+        - drop 掩码、append 字节（`_append_parts()` 在构造时已序列化）；
+        - 图层表副本（`_layer_transform()` 深拷贝每个 `LayerState`）。
+    因此快照之后继续编辑文档、撤销、甚至保存（`_bake_transforms()` 会就地
+    改写 `baked_*` 列）都不会改变这个快照写出的内容。列式数组本身仍按
+    引用共享（不复制 200k 行，~1ms 构造）；被原位修改的只有 `baked_*` 列，
+    而 patch 已不读它们。
+
+    需要把快照交给后台线程或脱离 Document 生命周期时，用 `freeze()`（或
+    `from_document(doc, freeze=True)` / `doc.scene_snapshot(freeze=True)`）：
+    把 DXF 物化成独立临时文件，得到一个完全干净、不可变的场景。用完
+    `close()` 或 `with` 清理临时文件。
+
+    源文件被外部改写时仍由 `DxfSource.check_fresh` 在写出时拦下。
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -44,6 +58,9 @@ class WritePlan:
     append_blocks: bytes | None = None
     append_records: bytes | None = None
     raw_transform: Callable | None = None
+    #: 冻结内容摘要（patch 值 / 图层快照 / append 字节 / drop 下标），由
+    #: `Scene.from_document` 构造时计算；同一修订号的不同改动摘要不同。
+    digest: str = ""
 
     def has_changes(self) -> bool:
         """是否有任何相对源文件字节的改动（与 `save_dxf` 的路径判定一致）。"""
@@ -64,7 +81,34 @@ class WritePlan:
         return (f"d{dirty}-x{drop}-a{len(self.append or b'')}"
                 f"-b{len(self.append_blocks or b'')}"
                 f"-r{len(self.append_records or b'')}"
-                f"-t{1 if self.raw_transform is not None else 0}")
+                f"-t{1 if self.raw_transform is not None else 0}"
+                + (f"-h{self.digest}" if self.digest else ""))
+
+
+def _plan_digest(plan: WritePlan, append_parts: list | None) -> str:
+    """把计划的冻结内容压成 16 位十六进制摘要（不读文件内容）。"""
+    h = hashlib.blake2b(digest_size=16)
+
+    def feed(tag: bytes, data: bytes | None) -> None:
+        h.update(tag)
+        if data is None:
+            h.update(b"\xff")
+        else:
+            h.update(len(data).to_bytes(8, "little"))
+            h.update(data)
+
+    feed(b"patch", str(getattr(plan.patch, "digest", "")).encode("ascii"))
+    feed(b"layers", str(getattr(plan.raw_transform, "digest", ""))
+         .encode("ascii"))
+    if plan.drop is not None:
+        feed(b"drop", np.flatnonzero(plan.drop).astype("<i8").tobytes())
+    else:
+        feed(b"drop", None)
+    feed(b"append", plan.append)
+    feed(b"blocks", plan.append_blocks)
+    feed(b"records", plan.append_records)
+    feed(b"parts", repr(append_parts or []).encode("ascii"))
+    return h.hexdigest()
 
 
 def _atomic_copy(src: Path, dst: Path) -> Path:
@@ -82,6 +126,13 @@ def _atomic_copy(src: Path, dst: Path) -> Path:
     return dst
 
 
+def _new_temp_dxf() -> Path:
+    fd, name = tempfile.mkstemp(prefix="cadeasy_scene_", suffix=".dxf")
+    os.close(fd)
+    os.unlink(name)                 # 让 write_dxf 的原子替换直接落到该名字
+    return Path(name)
+
+
 @dataclass(slots=True)
 class Scene:
     """生成内核的只读场景：DXF 路径 + 可选的源字节布局与增量写出计划。"""
@@ -92,6 +143,8 @@ class Scene:
     append_parts: list[tuple[int, int]] | None = None
     entity_count: int | None = None
     revision: int = 0
+    #: 是否为 `freeze()` 自建的临时文件（`close()` / `__del__` 负责删除）。
+    temporary: bool = False
 
     # ------------------------------------------------------------ 构造
     @classmethod
@@ -103,13 +156,14 @@ class Scene:
         return cls(dxf_path=p, revision=revision)
 
     @classmethod
-    def from_document(cls, doc) -> "Scene":
-        """把 Document 的快速保存状态冻结成场景快照。
+    def from_document(cls, doc, *, freeze: bool = False) -> "Scene":
+        """把 Document 的快速保存状态冻结成场景快照（COW）。
 
         需要 `doc._can_save_fast()` 为真（有 `fast.src` 且脏行有 patch）；
         否则抛 ValueError —— 调用方应退回完整路径（`ensure_ezdxf`）。
-        大数组（dirty/drop 掩码、append 字节）在构造时求值；`patch` 回调
-        与 `fast` 数组的绑定是「调用期内有效」的轻量视图（见模块说明）。
+        大数组（dirty/drop 掩码、append 字节）在构造时求值；脏实体的
+        patch 值与图层表副本也在构造时冻结，之后对文档的编辑不影响快照。
+        `freeze=True` 时进一步把 DXF 物化为独立临时文件（见 `freeze()`）。
         """
         if not doc._can_save_fast():
             raise ValueError("文档没有可用的快速写出布局")
@@ -123,7 +177,8 @@ class Scene:
             append_records=doc._append_records_text(),
             raw_transform=doc._layer_transform(),
         )
-        return cls(
+        plan.digest = _plan_digest(plan, append_parts)
+        scene = cls(
             dxf_path=Path(doc.dxf_path),
             source=doc._fast_src(),
             plan=plan,
@@ -131,6 +186,55 @@ class Scene:
             entity_count=len(doc.fast),
             revision=int(getattr(doc, "_revision", 0)),
         )
+        if freeze:
+            return scene.freeze()
+        return scene
+
+    # ------------------------------------------------------------ 生命周期
+    def freeze(self, dst: str | Path | None = None) -> "Scene":
+        """把场景物化成独立的 DXF 文件，返回不再依赖 Document 的新场景。
+
+        `dst` 为空时写到自建临时文件（返回的场景 `temporary=True`，用完
+        `close()` 或 `with` 清理）；给出 `dst` 时写到该路径，调用方负责。
+        干净场景 = 原子拷贝；文档快照 = 走一次 `write_dxf` 落盘。
+        """
+        target = _new_temp_dxf() if dst is None else Path(dst)
+        owned = dst is None
+        try:
+            if self.source is None or self.plan is None:
+                _atomic_copy(self.dxf_path, target)
+            else:
+                self.write_dxf(target)
+        except BaseException:
+            if owned:
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+            raise
+        return Scene(dxf_path=target, entity_count=self.entity_count,
+                     revision=self.revision, temporary=owned)
+
+    def close(self) -> None:
+        """释放 `freeze()` 自建的临时 DXF（非临时场景为空操作）。"""
+        if self.temporary:
+            self.temporary = False
+            try:
+                self.dxf_path.unlink()
+            except OSError:
+                pass
+
+    def __enter__(self) -> "Scene":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:                       # pragma: no cover
+        try:
+            self.close()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 属性
     @property

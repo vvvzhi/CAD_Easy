@@ -8,9 +8,15 @@
     - 一批场景共用**一次** ODA 调用：进程启动成本（冷启动可达 3s，热启动
       0.4–0.5s）只付一次。全部产物校验通过后才逐个原子替换目标。
 
-无持久会话：每次 `write_many` 都是全量转换。要突破单文件 200k ≈ 5s 的
-上限，需要 ODA Drawings SDK 的持久 worker（`incremental=True`），见
-`docs/GEN_ARCH_2026-12.md` 的 Phase 2 说明。
+无持久会话：每次 `write_many` 都是全量转换。要突破单文件 200k 的
+ODA 转换墙钟，需要 ODA Drawings SDK 的持久 worker（`incremental=True`），
+见 `docs/GEN_ARCH_2026-12.md` 的 Phase 2 说明。
+
+两个在 Phase 2 实测出来的吞吐参数：
+    - `audit=False`（默认）：ODA 的 audit 开关对 200k 图纸要慢 ~25%，
+      产出语义与开启时完全一致（读回逐列 0 误差）；需要 ODA 侧校验时传 True。
+    - 目标版本 R12–R2004 且暂存 DXF 含中文时，`dwg.convert_files` 自动把
+      暂存副本的 `$DWGCODEPAGE` 设为 ANSI_936，中文 TEXT/MTEXT/图层名无损。
 """
 
 from __future__ import annotations
@@ -42,11 +48,13 @@ class ConverterBackend:
         incremental=False,
         commercial=False,
         dwg_versions=tuple(_dwg.DWG_VERSIONS),
-        notes="ODA File Converter 命令行；批量目录一次调用；无持久会话",
+        notes="ODA File Converter 命令行；批量目录一次调用；无持久会话；"
+              "支持 R12–R2018（ACAD12–ACAD2018）",
     )
 
-    def __init__(self, *, timeout: float = 300.0) -> None:
+    def __init__(self, *, timeout: float = 300.0, audit: bool = False) -> None:
         self.timeout = float(timeout)
+        self.audit = bool(audit)
 
     # ------------------------------------------------------------ DwgBackend
     def write(self, scene: Scene, dst: str | Path, *, version: str | None = None,
@@ -90,10 +98,13 @@ class ConverterBackend:
             st = _dwg.ConvertStats()
             _dwg.convert_files(
                 staged, dst_list, output="DWG", version=version,
-                timeout=self.timeout, cancel=cancel, stats=st)
+                timeout=self.timeout, cancel=cancel, stats=st,
+                audit=self.audit)
             elapsed = (time.perf_counter() - t0) * 1000.0
             if progress is not None:
                 progress(1.0, "完成")
+            stats = st.as_dict()
+            stats["audit"] = self.audit
             return WriteResult(
                 paths=dst_list,
                 backend=self.name,
@@ -101,7 +112,7 @@ class ConverterBackend:
                 oda_calls=1,
                 input_bytes=st.input_bytes,
                 output_bytes=st.output_bytes,
-                stats=st.as_dict(),
+                stats=stats,
             )
         finally:
             shutil.rmtree(work, ignore_errors=True)

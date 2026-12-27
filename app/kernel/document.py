@@ -626,18 +626,21 @@ class Document:
 
     # ------------------------------------------------------------ 快速保存辅助
 
-    def scene_snapshot(self):
+    def scene_snapshot(self, *, freeze: bool = False):
         """生成内核的场景快照（`app.gen.Scene`）；不能增量写出时返回 None。
 
         与 `_can_save_fast()` 同口径：有 `fast.src` 且脏行有 patch 时可用。
-        快照在当前调用期内有效，消费方（`write_dxf` / `ConverterBackend`）
-        同步读完即弃；并发编辑场景的快照属于 Phase 2 的 COW 范围。
+        快照在构造时冻结脏实体的 patch 值与图层表副本（COW），之后继续
+        编辑（甚至再保存触发 `_bake_transforms`）不会改变快照写出的内容；
+        源文件被外部改写时仍会被 `DxfSource.check_fresh` 拦下。
+        `freeze=True` 进一步把 DXF 物化成独立临时文件（`Scene.freeze()`），
+        供后台线程/并发生成使用（用完 `close()` 或 `with`）。
         """
         from ..gen.scene import Scene
 
         if not self._can_save_fast():
             return None
-        return Scene.from_document(self)
+        return Scene.from_document(self, freeze=freeze)
 
     def _can_save_fast(self) -> bool:
         """快速保存的前提：有源字节布局，且改动能被增量表达。
@@ -872,7 +875,7 @@ class Document:
         return b"".join(parts) or None
 
     def _make_patch(self):
-        """构造 patch 回调给 `fast_write.save_dxf`。
+        """构造 patch 回调给 `fast_write.save_dxf`；构造时冻结每个脏实体的决策。
 
         脏实体按组码替换，未涉及的标签（XDATA/扩展字典/代理对象）原样
         保留。
@@ -891,10 +894,19 @@ class Document:
         合法、audit 0 错 —— 最难查的那一类。所以这里按实体类型分流：
         复合实体交给 `tags_xlate.translate_entity`（按 `xlat_dx/dy` 累计
         平移量逐码相加），其余仍用组码替换。
+
+        ═══ Phase 2：COW 冻结（构造即拍板） ═══
+        早先闭包在写出时才读 `_pending_patch` 与 `F.xlat_* / baked_*`：
+        快照之后继续编辑（移动、撤销、改属性）或保存（`_bake_transforms`
+        原地改写 baked 列）都会改变快照写出的内容。现在在这里就把每个
+        脏源条目的组码值与有效变换冻结进 `entries`：之后对文档的任何
+        编辑都不影响这个快照，代价只与脏实体数成正比。
         """
         prov = self._patch_provider
         if prov is None:
             return None
+
+        import numpy as np
 
         from ..io.fast_write import patch_tags
         from ..io.tags_xlate import TRANSLATABLE, translate_entity
@@ -903,49 +915,70 @@ class Document:
         types = F.types
         src = self.fast.src
 
+        # 源条目号 k → (可仿射, 类型名, 组码值, dx, dy, ang, kk) | None
+        entries: dict[int, tuple | None] = {}
+        mask = self._dirty_mask()
+        if mask is not None:
+            for k in np.flatnonzero(mask).tolist():
+                # k 是**源条目号**；保存后重绑源时它不等于内存行号。
+                r = src.row(k)
+                values = prov(r)
+                if values is None:
+                    entries[k] = None
+                    continue
+                typ = bytes(types[r]).decode("ascii", "replace").strip("\0 ")
+                if typ in TRANSLATABLE:
+                    # 有效变换 = 当前累计 ∘ 已烘焙的逆。字节里已经包含的
+                    # 变换不能重复施加，否则「保存 → 撤销 → 再保存」会
+                    # 把已落盘的量又加一遍（实例：移动 +7 → 保存 → 撤销 →
+                    # 保存，文件里还是 +7）。
+                    dx = (float(F.xlat_dx[r]) if F.xlat_dx is not None else 0.0) \
+                        - (float(F.baked_dx[r]) if F.baked_dx is not None else 0.0)
+                    dy = (float(F.xlat_dy[r]) if F.xlat_dy is not None else 0.0) \
+                        - (float(F.baked_dy[r]) if F.baked_dy is not None else 0.0)
+                    ang = (float(F.xform_a[r]) if F.xform_a is not None else 0.0) \
+                        - (float(F.baked_a[r]) if F.baked_a is not None else 0.0)
+                    bk = float(F.baked_k[r]) if F.baked_k is not None else 1.0
+                    kk = (float(F.xform_k[r]) if F.xform_k is not None else 1.0) \
+                        / bk if bk else 1.0
+                    # 复合实体的组码替换里**不能**含坐标：那会把重复出现的
+                    # 点码压平。只允许非坐标码（如 DIMENSION 的组码 1 覆盖
+                    # 文字）走 patch_tags，坐标全部由下面的仿射处理。
+                    vals = {c: v for c, v in values.items()
+                            if not _is_point_code(c)}
+                    entries[k] = (True, typ, vals, dx, dy, ang, kk)
+                else:
+                    entries[k] = (False, typ, dict(values), 0.0, 0.0, 0.0, 1.0)
+
         def patch(k: int, block: bytes) -> bytes:
-            # k 是**源条目号**；保存后重绑源时它不等于内存行号。
-            r = src.row(k)
-            values = prov(r)
-            if values is None:
+            entry = entries.get(k)
+            if entry is None:
                 return block              # 无改动
+            translatable, typ, vals, dx, dy, ang, kk = entry
+            if not translatable:
+                return patch_tags(block, vals)
+            out = block
+            if typ != "DIMENSION" and (ang != 0.0 or kk != 1.0):
+                # 绕原点旋转/缩放 + 平移补偿。`xlat_dx/dy` 已把
+                # 「绕某点」折算成「绕原点 + 平移」（见
+                # `EditTable._record_origin`），所以这里顺序是
+                # 先变换、后平移。
+                from ..io.tags_affine import transform_entity
 
-            typ = bytes(types[r]).decode("ascii", "replace").strip("\0 ")
-            if typ in TRANSLATABLE:
-                # 有效变换 = 当前累计 ∘ 已烘焙的逆。字节里已经包含的
-                # 变换不能重复施加，否则「保存 → 撤销 → 再保存」会
-                # 把已落盘的量又加一遍（实例：移动 +7 → 保存 → 撤销 →
-                # 保存，文件里还是 +7）。
-                dx = (float(F.xlat_dx[r]) if F.xlat_dx is not None else 0.0) \
-                    - (float(F.baked_dx[r]) if F.baked_dx is not None else 0.0)
-                dy = (float(F.xlat_dy[r]) if F.xlat_dy is not None else 0.0) \
-                    - (float(F.baked_dy[r]) if F.baked_dy is not None else 0.0)
-                ang = (float(F.xform_a[r]) if F.xform_a is not None else 0.0) \
-                    - (float(F.baked_a[r]) if F.baked_a is not None else 0.0)
-                bk = float(F.baked_k[r]) if F.baked_k is not None else 1.0
-                kk = (float(F.xform_k[r]) if F.xform_k is not None else 1.0) \
-                    / bk if bk else 1.0
-                # 复合实体的组码替换里**不能**含坐标：那会把重复出现的
-                # 点码压平。只允许非坐标码（如 DIMENSION 的组码 1 覆盖
-                # 文字）走 patch_tags，坐标全部由下面的仿射处理。
-                vals = {c: v for c, v in values.items()
-                        if not _is_point_code(c)}
-                out = block
-                if typ != "DIMENSION" and (ang != 0.0 or kk != 1.0):
-                    # 绕原点旋转/缩放 + 平移补偿。`xlat_dx/dy` 已把
-                    # 「绕某点」折算成「绕原点 + 平移」（见
-                    # `EditTable._record_origin`），所以这里顺序是
-                    # 先变换、后平移。
-                    from ..io.tags_affine import transform_entity
+                scaled = transform_entity(out, typ, factor=kk)
+                rotated = transform_entity(scaled, typ, angle=ang)
+                out = rotated
+            out = translate_entity(out, typ, dx, dy)
+            return patch_tags(out, vals) if vals else out
 
-                    scaled = transform_entity(out, typ, factor=kk)
-                    rotated = transform_entity(scaled, typ, angle=ang)
-                    out = rotated
-                out = translate_entity(out, typ, dx, dy)
-                return patch_tags(out, vals) if vals else out
+        # 冻结内容的稳定摘要：供 Scene.fingerprint / 结果缓存区分「同一修订
+        # 号、不同改动」的快照（例如多次移动后脏集合与摘要都不同）。
+        import hashlib
 
-            return patch_tags(block, values)
-
+        h = hashlib.blake2b(digest_size=16)
+        h.update(repr(sorted(entries.items(), key=lambda kv: kv[0]))
+                 .encode("utf-8", "backslashreplace"))
+        patch.digest = h.hexdigest()
         return patch
 
     def _layer_transform(self):
@@ -961,14 +994,22 @@ class Document:
         if getattr(self, "fast", None) is None:
             return None
 
+        from dataclasses import replace as _dc_replace
+
         from ..io.fast_layers import patch_layer_table
 
         lt = self.layers
-        snapshot = {nm: lt.get(nm) for nm in lt.names()}
+        # COW：LayerState 是可变对象，`lt.get` 返回的是文档正在用的实例；
+        # `patch_layer_table` 还会原地写 `rec.name`。快照必须持有副本，否则
+        # 快照之后的图层编辑（改颜色/开关/新建图层）会改变快照写出的字节。
+        snapshot = {}
+        for nm in lt.names():
+            st = lt.get(nm)
+            snapshot[nm] = _dc_replace(st) if st is not None else None
         current = lt.current
-        new_layers = dict(getattr(self, "_new_layers", None) or {})
         # 新建图层同时也在 `snapshot` 里；`new_layers` 只用于「需要插新记录」
-        new_layers = {nm: st for nm, st in new_layers.items()
+        new_layers = {nm: _dc_replace(st) for nm, st in
+                      (getattr(self, "_new_layers", None) or {}).items()
                       if nm in snapshot}
 
         def transform(blob: bytes) -> bytes:
@@ -976,6 +1017,13 @@ class Document:
                                      new_layers=new_layers,
                                      current=current)
 
+        import hashlib
+
+        h = hashlib.blake2b(digest_size=16)
+        h.update(repr((sorted(snapshot.items(), key=lambda kv: kv[0]),
+                       sorted(new_layers.items(), key=lambda kv: kv[0]),
+                       current)).encode("utf-8", "backslashreplace"))
+        transform.digest = h.hexdigest()
         return transform
 
     def _fast_save_recoverable(self, exc: Exception) -> bool:

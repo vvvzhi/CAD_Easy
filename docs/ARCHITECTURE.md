@@ -2341,7 +2341,7 @@ GUI 层曾通过 `QTimer.singleShot(0, _seed_sample)` 延时塞一批 M0 演示�
 ### P1：DWG 目标版本可选（完成）
 
 保存 DWG 时不再写死 R2018。`app/io/dwg.py` 提供 `DWG_VERSIONS`
-（ACAD9…ACAD2018）与 `normalize_version()`：接受 ODA 版本名、`R12/R14/R2000/R2004/R2007/R2010/R2013/R2018` 别名，大小写不敏感，未知值回退 `DWG_VERSION`（默认 `ACAD2018`）。版本参数沿 `MainWindow._save_as / _confirm_discard` → `save_task(dwg_version=)` → `Document.save(dwg_version=)` → `dxf_to_dwg(version=)` → `ODAFileConverter.exe … <version> DWG` 全链透传。
+（R12–R2018：ACAD12/ACAD13/ACAD14/ACAD2000/ACAD2004/ACAD2007/ACAD2010/ACAD2013/ACAD2018）与 `normalize_version()`：接受 ODA 版本名、`R12/R13/R14/R2000/R2004/R2007/R2010/R2013/R2018` 别名，大小写不敏感，未知值回退 `DWG_VERSION`（默认 `ACAD2018`）。（Phase 2 起 ACAD9/ACAD10 已从 `DWG_VERSIONS` 移除：ODA File Converter 27.10 对本机输入会静默无产出或挂起，旧配置值经 `normalize_version()` 回退默认；详见 `docs/GEN_ARCH_2026-12.md` §5.3。R12–R2004 含中文时只改暂存副本 `$DWGCODEPAGE=ANSI_936`。）版本参数沿 `MainWindow._save_as / _confirm_discard` → `save_task(dwg_version=)` → `Document.save(dwg_version=)` → `dxf_to_dwg(version=)` → `ODAFileConverter.exe … <version> DWG` 全链透传。
 
 UI 上另存 DWG 与「关闭时保存 DWG」都会弹 `QInputDialog.getItem` 选版本（记住上次选择）；用户取消则**中止保存**而不是静默退回默认版本，避免「以为存成 R2007 实际存成 R2018」。`test_dwg_roundtrip.py` 6b 节按文件头魔数验证三档跨代版本真的生效（ACAD2007→`AC1021`、ACAD2013→`AC1027`、ACAD2018→`AC1032`），并各自重新打开校验实体数。
 

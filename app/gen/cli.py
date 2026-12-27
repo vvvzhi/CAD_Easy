@@ -4,6 +4,7 @@
     python -m app.gen a.dxf b.dxf -o out/
     python -m app.gen drawings/ -r -o dwg_out/ --workers 2 --batch-size 64
     python -m app.gen drawings/ -o dwg_out/ --version R2013 --json report.json
+    python -m app.gen drawings/ -o dwg_out/ --cache            # 结果缓存
 
 约定：
     - 输入只接受 .dxf（UTF-8）；目录默认只扫一层，-r 递归。
@@ -11,6 +12,10 @@
     - 所有文件一次性（按批）交给 ODA File Converter；过程中按批打印进度，
       失败文件不拖垮其他文件（逐文件隔离重试），退出码 0/1/130。
     - `--skip-existing`：目标已存在则跳过（构建型批处理的增量模式）。
+    - `--cache`：按内容寻址的结果缓存（默认关闭；`--cache-dir` 隐含启用）。
+      命中时直接从缓存原子拷贝，0 次 ODA 调用；键含源文件字节哈希、目标
+      版本、后端名与冻结的增量计划摘要。
+    - `--audit`：让 ODA 对每个产物做 audit（默认关闭，200k 约慢 25%）。
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from pathlib import Path
 
 from ..io import dwg as _dwg
 from ..io.cancel import CancelToken, Cancelled
+from .cache import CachedBackend, ResultCache, default_cache_dir
 from .converter import ConverterBackend
 from .orchestrator import GenerationOrchestrator, GenJob, JobOutcome
 from .scene import Scene
@@ -125,6 +131,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="目标 DWG 已存在（非空）则跳过")
     ap.add_argument("--no-isolate", action="store_true",
                     help="关闭批内失败隔离（默认一批失败时逐个重试）")
+    ap.add_argument("--audit", action="store_true",
+                    help="让 ODA 对每个产物做 audit（默认关闭，200k 约慢 25%%）")
+    ap.add_argument("--cache", action="store_true",
+                    help="启用按内容寻址的结果缓存（相同内容/版本命中时跳过 ODA）")
+    ap.add_argument("--cache-dir", default=None,
+                    help=f"结果缓存目录（隐含 --cache；默认 {default_cache_dir()}）")
+    ap.add_argument("--cache-max-entries", type=int, default=0,
+                    help="缓存最多保留条数，0 = 不限（默认 0）")
     ap.add_argument("--json", default=None, help="把生成报告写成 JSON 文件")
     ap.add_argument("--quiet", action="store_true", help="不打印进度")
     args = ap.parse_args(argv)
@@ -154,17 +168,26 @@ def main(argv: list[str] | None = None) -> int:
               "请运行 tools/get_oda.py --install 安装。", file=sys.stderr)
         return 2
 
-    backend = ConverterBackend(timeout=args.timeout)
+    inner = ConverterBackend(timeout=args.timeout, audit=args.audit)
+    cache_enabled = bool(args.cache or args.cache_dir is not None)
+    cache: ResultCache | None = None
+    backend = inner
+    if cache_enabled:
+        cache = ResultCache(args.cache_dir or default_cache_dir(),
+                            max_entries=args.cache_max_entries or None)
+        backend = CachedBackend(inner, cache)
     orch = GenerationOrchestrator(
         backend, workers=args.workers, batch_size=args.batch_size,
         isolate_failures=not args.no_isolate)
     prog = _ProgressPrinter(quiet=args.quiet)
 
     if not args.quiet:
+        extra = (f"，缓存 {cache.root}" if cache is not None else "")
+        extra += ("，audit" if args.audit else "")
         print(f"cadeasy-gen：{len(sources)} 个 DXF → {len(jobs)} 个 DWG"
               + (f"，跳过已存在 {len(skipped)} 个" if skipped else "")
               + f"（后端 {backend.name}，workers={args.workers}，"
-                f"batch={args.batch_size}）", file=sys.stderr)
+                f"batch={args.batch_size}{extra}）", file=sys.stderr)
 
     # 把执行放进工作线程：主线程只在 0.2s 轮询里等待，Ctrl+C 能立刻置位
     # 取消令牌，由 dwg 层杀掉正在跑的 ODA 子进程。
@@ -217,16 +240,27 @@ def main(argv: list[str] | None = None) -> int:
     else:
         status = "完成"
         code = 0
+    cache_note = ""
+    if cache is not None:
+        cs = cache.stats
+        cache_note = (f"，缓存命中 {cs.hits}/{cs.hits + cs.misses}"
+                      f"（写入 {cs.stores}）")
     print(f"{status}：成功 {len(ok)} / 失败 {len(failed)} / 跳过 {len(skipped)}"
-          f"，耗时 {elapsed_ms:.0f} ms（{rate:.1f} 文件/s）", flush=True)
+          f"，耗时 {elapsed_ms:.0f} ms（{rate:.1f} 文件/s）{cache_note}",
+          flush=True)
 
     if args.json:
         report = {
             "status": status,
             "backend": backend.name,
+            "inner_backend": inner.name,
+            "audit": bool(args.audit),
             "version": version or _dwg.DWG_VERSION,
             "oda": str(_dwg.find_converter()),
             "out_dir": str(out_dir),
+            "cache_enabled": cache is not None,
+            "cache_dir": str(cache.root) if cache is not None else None,
+            "cache_stats": cache.stats.as_dict() if cache is not None else None,
             "total": n_files,
             "ok": len(ok),
             "failed": len(failed),
